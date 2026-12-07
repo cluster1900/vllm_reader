@@ -89,8 +89,21 @@ jobs:
           printf '{"executablePath":"%s","args":["--no-sandbox","--disable-dev-shm-usage"]}\n' "${CHROME}" \
             > epub/puppeteer-config.json
 
+      - name: Install CJK fonts for PDF verification
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk poppler-utils
+
       - name: Build EPUB and validate it (build_epub.py runs check_epub.py)
-        run: python3 scripts/build_epub.py
+        run: python3 scripts/build_epub.py --keep-stage --workers 4
+
+      - name: Build GitHub Pages HTML reader and standalone offline HTML
+        run: python3 scripts/build_html.py --site-dir build/site --standalone-output dist/vllm-source-guide.html
+
+      - name: Build A4 PDF and check metadata
+        run: |
+          python3 scripts/build_pdf.py --output dist/vllm-source-guide.pdf
+          pdfinfo dist/vllm-source-guide.pdf
 
       - name: Build formula preview (Pandoc MathML vs MathJax SVG)
         run: python3 scripts/build_math_preview.py

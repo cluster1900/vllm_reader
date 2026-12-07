@@ -162,10 +162,10 @@ $$
 p_i = \frac{e^{z_i}}{\sum_j e^{z_j}}
 $$
 
-**白话：**softmax 把一串可正可负的分数变成一串加起来等于 1 的正数：分数越大，分到的比例越大；
+**白话：** softmax 把一串可正可负的分数变成一串加起来等于 1 的正数：分数越大，分到的比例越大；
 比例只取决于分数之间的差距，不取决于分数本身有多大。
 
-**其中：**$z$ 是形状 `[vocab_size]` 的分数向量，词表大小写作 $\lvert\mathcal V\rvert$（在张量形状里写 `vocab_size`）；
+**其中：** $z$ 是形状 `[vocab_size]` 的分数向量，词表大小写作 $\lvert\mathcal V\rvert$（在张量形状里写 `vocab_size`）；
 $z_i$ 是候选 $i$ 的 logit，$j$ 遍历全部候选；$e\approx2.718$ 是自然指数的底数；$p_i$ 是无单位的概率。
 
 **怎么算出来：**
@@ -177,7 +177,7 @@ $z_i$ 是候选 $i$ 的 logit，$j$ 遍历全部候选；$e\approx2.718$ 是自�
 算例：取 $z=[4,2,1,0]$（后文 temperature 一节用同一组数）。$e^4\approx54.598$、$e^2\approx7.389$、$e^1\approx2.718$、$e^0=1$，
 总和约 65.705，所以 $p_0\approx54.598/65.705\approx0.8310$。两个候选分数相同时 $p=e^{z}/(2e^{z})=1/2$，各占一半。
 
-**核对：**随书 `softmax()`（`examples/ch01_minimal_inference.py`）按这个定义实现，只是先减去最大值（原因见 1.3 节“稳定 softmax”）；
+**核对：** 随书 `softmax()`（`examples/ch01_minimal_inference.py`）按这个定义实现，只是先减去最大值（原因见 1.3 节“稳定 softmax”）；
 上面的 0.8310 与 temperature 一节 $\tau=1$ 的那一列一致，由 `examples/ch01_numerical_walkthrough.py` 与
 `tests/test_ch01_numerical_walkthrough.py` 固定。
 
@@ -234,10 +234,10 @@ $$
 \operatorname{MLP}(x) = W_{\mathrm{down}}\bigl(\operatorname{SiLU}(W_{\mathrm{gate}}x) \odot W_{\mathrm{up}}x\bigr)
 $$
 
-**白话：**先把一个 token 的向量同时送进两条路：一条经过 SiLU 变成“门”（各维度放行多少），
+**白话：** 先把一个 token 的向量同时送进两条路：一条经过 SiLU 变成“门”（各维度放行多少），
 另一条是“内容”；门和内容逐维相乘，再投影回原来的宽度。它只在每个 token 自己的向量上做运算，不混合不同位置。
 
-**其中：**$x$ 是一个 token 的列向量（本节局部字母），shape `[D]`，$D$ 是 hidden size；
+**其中：** $x$ 是一个 token 的列向量（本节局部字母），shape `[D]`，$D$ 是 hidden size；
 $D_{\mathrm{ff}}$ 是 MLP 中间宽度，$W_{\mathrm{gate}}$、$W_{\mathrm{up}}$ 的 shape 为 `[D_ff,D]`，$W_{\mathrm{down}}$ 为 `[D,D_ff]`；
 $\odot$ 是对应位置相乘；SiLU 逐元素计算 $\operatorname{SiLU}(u)=u/(1+e^{-u})$，$u$ 是任一标量输入（本节局部字母），
 可理解为按输入大小调节通过量的门：$u$ 很大时几乎原样通过，$u$ 很负时接近 0。
@@ -254,7 +254,7 @@ gate 路 $1\times1+1\times2=3$，$\operatorname{SiLU}(3)=3/(1+e^{-3})\approx2.85
 逐位置相乘得 $2.858\times(-1)=-2.858$；再乘 $W_{\mathrm{down}}$ 得输出 $[2\times(-2.858),\,3\times(-2.858)]\approx[-5.715,\,-8.573]$，
 shape 从 `[1]` 回到 `[2]`。
 
-**核对：**`LlamaMLP`（`vllm/model_executor/models/llama.py`）用合并列并行线性层 `gate_up_proj`（输出宽度 `[intermediate_size] * 2`）一次算出 gate 与 up 两段，在 `forward` 中经 `maybe_fused_act_quant` 调用 `SiluAndMul`（`vllm/model_executor/layers/activation.py::SiluAndMul.forward_native` 对前半 `x[..., :d]` 做 `F.silu` 再乘后半 `x[..., d:]`），最后经行并行线性层 `down_proj` 投影回 `hidden_size`；构造函数只接受 `hidden_act == "silu"`。随书 `ToyDecoder._finish_layer`（`examples/ch01_minimal_inference.py`）中的 `silu(left) * right` 是同一个计算。
+**核对：** `LlamaMLP`（`vllm/model_executor/models/llama.py`）用合并列并行线性层 `gate_up_proj`（输出宽度 `[intermediate_size] * 2`）一次算出 gate 与 up 两段，在 `forward` 中经 `maybe_fused_act_quant` 调用 `SiluAndMul`（`vllm/model_executor/layers/activation.py::SiluAndMul.forward_native` 对前半 `x[..., :d]` 做 `F.silu` 再乘后半 `x[..., d:]`），最后经行并行线性层 `down_proj` 投影回 `hidden_size`；构造函数只接受 `hidden_act == "silu"`。随书 `ToyDecoder._finish_layer`（`examples/ch01_minimal_inference.py`）中的 `silu(left) * right` 是同一个计算。
 
 本式用列向量；下一节为了展示多 token batch，改用每行一个 token 的矩阵表示（权重相应转置）。源码中 `gate_proj` 与 `up_proj` 被合并为
 `MergedColumnParallelLinear`，这是执行优化和 Tensor Parallel 布局，不改变上述数学角色。
@@ -311,9 +311,9 @@ $$
 - **Key：** 当前 token 提供什么可匹配的索引特征。
 - **Value：** 匹配后真正被聚合的内容。
 
-**白话：**同一份 hidden state $X$ 分别乘三个不同的权重矩阵，得到三种用途不同的向量：拿去“提问”的 $Q$、拿去“被匹配”的 $K$、拿去“被取走”的 $V$。
+**白话：** 同一份 hidden state $X$ 分别乘三个不同的权重矩阵，得到三种用途不同的向量：拿去“提问”的 $Q$、拿去“被匹配”的 $K$、拿去“被取走”的 $V$。
 
-**其中：**$X$ 是这一层 `input_layernorm`（RMSNorm）之后的 hidden state，shape `[T,D]`，每行是一个 token；
+**其中：** $X$ 是这一层 `input_layernorm`（RMSNorm）之后的 hidden state，shape `[T,D]`，每行是一个 token；
 $W_Q$、$W_K$、$W_V$ 是训练得到的权重。先看单个 head：用“每行一个 token”的写法，$W_Q$、$W_K$ 的 shape 是 `[D,d_h]`，$W_V$ 是 `[D,d_v]`，
 于是 $Q$ 是 `[T,d_h]`、$K$ 是 `[T,d_h]`、$V$ 是 `[T,d_v]`；$d_h$ 是 Query/Key 的单 head 宽度，$d_v$ 是 Value 的单 head 宽度（Llama 里两者相等）。
 真实模型有多个 head，每个 head 各有一份这样的切片，合并成一个大矩阵一次算出（见下文“Multi-Head 与 GQA”）。
@@ -330,7 +330,7 @@ $W_Q$、$W_K$、$W_V$ 是训练得到的权重。先看单个 head：用“每�
 若 $W_Q=\begin{bmatrix}1&0\\0&0.5\end{bmatrix}$，当前（第 3 个）token 的 $q=[1,1]W_Q=[1\times1+1\times0,\ 1\times0+1\times0.5]=[1,0.5]$，正是下一小节的 $Q$。
 $V$ 由另一个 $W_V$ 得到，下一小节直接给出结果。
 
-**核对：**vLLM 的 `LlamaAttention.forward`（`vllm/model_executor/models/llama.py`）通过合并投影一次算出 Q/K/V，再对 Q、K 应用 RoPE（1.4 节）后交给通用 `Attention`（完整调用链见 1.9 节）。随书 `ToyDecoder._qkv`（`examples/ch01_minimal_inference.py`）同样先 RMSNorm、再投影、再对 $Q$、$K$ 做旋转。
+**核对：** vLLM 的 `LlamaAttention.forward`（`vllm/model_executor/models/llama.py`）通过合并投影一次算出 Q/K/V，再对 Q、K 应用 RoPE（1.4 节）后交给通用 `Attention`（完整调用链见 1.9 节）。随书 `ToyDecoder._qkv`（`examples/ch01_minimal_inference.py`）同样先 RMSNorm、再投影、再对 $Q$、$K$ 做旋转。
 
 单个 head 的 attention 为：
 
@@ -341,9 +341,9 @@ $$
 \end{aligned}
 $$
 
-**白话：**每个 Query 拿去和所有“可见”的 Key 比相似度，把相似度用 softmax 变成加起来为 1 的权重，再按权重把对应的 Value 混合起来，得到这个 Query 的输出。
+**白话：** 每个 Query 拿去和所有“可见”的 Key 比相似度，把相似度用 softmax 变成加起来为 1 的权重，再按权重把对应的 Value 混合起来，得到这个 Query 的输出。
 
-**其中：**先取单 head、无 batch 的例子：若本轮有 $N_q$ 个 Query、可读取 $N_k$ 个历史及当前位置，则 $Q$ 是 `[N_q,d_h]`、$K$ 是 `[N_k,d_h]`、$V$ 是 `[N_k,d_v]`；
+**其中：** 先取单 head、无 batch 的例子：若本轮有 $N_q$ 个 Query、可读取 $N_k$ 个历史及当前位置，则 $Q$ 是 `[N_q,d_h]`、$K$ 是 `[N_k,d_h]`、$V$ 是 `[N_k,d_v]`；
 上标 $\top$ 表示转置，$K^{\top}$ 是 `[d_h,N_k]`；$\mathrm{Mask}$ 与分数表同形状 `[N_q,N_k]`，允许位置填 0，屏蔽位置填 $-\infty$；
 softmax 对分数表的每一行（沿 key 方向）归一化。分数和权重都没有时间或字节单位。
 
@@ -358,7 +358,7 @@ softmax 对分数表的每一行（沿 key 方向）归一化。分数和权重�
 
 下一小节用 3 个 Key 把这五步逐个数字算一遍。
 
-**核对：**`LlamaAttention.__init__`（`vllm/model_executor/models/llama.py`）计算 `self.scaling = self.head_dim**-0.5`，并在构造通用 `Attention` 时作为缩放因子传入；随书 `ToyDecoder._finish_layer`（`examples/ch01_minimal_inference.py`）先算 `dot(query, key) / math.sqrt(...)`、再 `softmax`、再按权重累加 Value。真实 backend 的 kernel 通常不物化 $\mathrm{Mask}$ 这张表，而是用 causal 参数和 metadata 达到同样的屏蔽效果（第 06 章）。
+**核对：** `LlamaAttention.__init__`（`vllm/model_executor/models/llama.py`）计算 `self.scaling = self.head_dim**-0.5`，并在构造通用 `Attention` 时作为缩放因子传入；随书 `ToyDecoder._finish_layer`（`examples/ch01_minimal_inference.py`）先算 `dot(query, key) / math.sqrt(...)`、再 `softmax`、再按权重累加 Value。真实 backend 的 kernel 通常不物化 $\mathrm{Mask}$ 这张表，而是用 causal 参数和 metadata 达到同样的屏蔽效果（第 06 章）。
 
 ```mermaid
 flowchart LR
@@ -385,11 +385,11 @@ flowchart LR
 
 **为什么除以 $\sqrt{d_h}$？**
 
-**白话：**$d_h$ 越大，点积的数值波动越大，softmax 容易“一边倒”；除以 $\sqrt{d_h}$ 把波动拉回到固定尺度。
+**白话：** $d_h$ 越大，点积的数值波动越大，softmax 容易“一边倒”；除以 $\sqrt{d_h}$ 把波动拉回到固定尺度。
 
-**其中：**$q,k$ 是 Query、Key 中的一行（长度 $d_h$），$q_i$、$k_i$ 是它们的第 $i$ 个分量（$i$ 为局部下标）。
+**其中：** $q,k$ 是 Query、Key 中的一行（长度 $d_h$），$q_i$、$k_i$ 是它们的第 $i$ 个分量（$i$ 为局部下标）。
 
-**怎么算出来：**先看一个简化假设：$q,k$ 的所有分量相互独立，均值为 0、方差为 1。
+**怎么算出来：** 先看一个简化假设：$q,k$ 的所有分量相互独立，均值为 0、方差为 1。
 
 1. 一个乘积项 $q_ik_i$：两个独立零均值变量的乘积，均值为 0，方差为 $\mathbb E[q_i^2]\,\mathbb E[k_i^2]=1\times1=1$；
 2. 点积 $q\cdot k=\sum_i q_ik_i$ 是 $d_h$ 个相互独立的乘积项之和，均值为 0，方差为 $d_h\times1=d_h$（独立变量的方差相加）；
@@ -406,13 +406,13 @@ flowchart LR
 例如 `[1000,999]` 先变为 `[0,-1]`，再求指数；不能声称只靠除以维度平方根就防止溢出。
 本章教学函数也采用减最大值的方法。
 
-**白话：**softmax 里每个分数同时减去同一个数，结果不变；减去最大值只是为了不让指数溢出。
+**白话：** softmax 里每个分数同时减去同一个数，结果不变；减去最大值只是为了不让指数溢出。
 
-**怎么算出来：**把分子分母同乘 $e^{-c}$：$\dfrac{e^{z_i}}{\sum_j e^{z_j}}=\dfrac{e^{z_i-c}}{\sum_j e^{z_j-c}}$（$c$ 是任意常数，这里取最大分数）。
+**怎么算出来：** 把分子分母同乘 $e^{-c}$：$\dfrac{e^{z_i}}{\sum_j e^{z_j}}=\dfrac{e^{z_i-c}}{\sum_j e^{z_j-c}}$（$c$ 是任意常数，这里取最大分数）。
 算例：$[1000,999]$ 取 $c=1000$ 得 $[0,-1]$，$e^0=1$、$e^{-1}\approx0.368$，权重为 $[1/1.368,\ 0.368/1.368]\approx[0.731,\ 0.269]$；
 直接算 $e^{1000}$ 会超出 float32（上限约 $e^{88.7}$）和 float64（上限约 $e^{709.8}$）的表示范围，得到 Inf。
 
-**核对：**随书 `softmax()`（`examples/ch01_minimal_inference.py`）先求 `max(values)` 再相减。
+**核对：** 随书 `softmax()`（`examples/ch01_minimal_inference.py`）先求 `max(values)` 再相减。
 
 ### 一个可以手算的 Attention
 
@@ -427,15 +427,15 @@ V &= \begin{bmatrix}1.0&0.0\\0.0&2.0\\2.0&1.0\end{bmatrix}.
 \end{aligned}
 $$
 
-**白话：**这是一个为手算而编的最小例子：一个 Query 去看三个位置，每个位置有一个 Key 和一个 Value。
+**白话：** 这是一个为手算而编的最小例子：一个 Query 去看三个位置，每个位置有一个 Key 和一个 Value。
 
-**其中：**这些都是**教学数字**，不是真实模型的取值。$Q$ 是 `[N_q,d_h]`=`[1,2]`（只有当前这一个 Query，$N_q=1$）；$K$ 是 `[N_k,d_h]`=`[3,2]`、$V$ 是 `[N_k,d_v]`=`[3,2]`
+**其中：** 这些都是**教学数字**，不是真实模型的取值。$Q$ 是 `[N_q,d_h]`=`[1,2]`（只有当前这一个 Query，$N_q=1$）；$K$ 是 `[N_k,d_h]`=`[3,2]`、$V$ 是 `[N_k,d_v]`=`[3,2]`
 （$N_k=3$，$d_h=d_v=2$）。$K$、$V$ 的三行分别对应位置 0、1、2，记作 $K_0,K_1,K_2$ 与 $V_0,V_1,V_2$。
 
-**怎么算出来：**当前 token 是第 3 个，位置 0、1、2 都不晚于它（包括它自己），所以这一行 $\mathrm{Mask}$ 全是 0，可以直接省掉；
+**怎么算出来：** 当前 token 是第 3 个，位置 0、1、2 都不晚于它（包括它自己），所以这一行 $\mathrm{Mask}$ 全是 0，可以直接省掉；
 真实模型里，$K$ 的前几行来自缓存，最后一行由当前 token 现算。三个 Key 选成 $[1,0]$、$[0,1]$、$[1,1]$，是为了让它们与 $Q$ 的点积各不相同。
 
-**核对：**这组数字与 `examples/ch01_numerical_walkthrough.py` 的 `attention_walkthrough()` 使用的 `query`、`keys`、`values` 相同，
+**核对：** 这组数字与 `examples/ch01_numerical_walkthrough.py` 的 `attention_walkthrough()` 使用的 `query`、`keys`、`values` 相同，
 `tests/test_ch01_numerical_walkthrough.py` 固定了下面的输出。
 
 第一步，计算缩放点积：先对每个 Key 求点积 $Q\cdot K_j$（对应分量相乘再相加），再除以 $\sqrt{d_h}=\sqrt{2}\approx1.4142$：
@@ -452,9 +452,9 @@ $$
 a\approx[0.3199,\;0.2246,\;0.4555].
 $$
 
-**白话：**softmax 把三个分数变成三个加起来为 1 的权重：分数最高的 K2 权重最大，K1 最小。
+**白话：** softmax 把三个分数变成三个加起来为 1 的权重：分数最高的 K2 权重最大，K1 最小。
 
-**其中：**$a$ 是长度 $N_k=3$ 的权重向量，$a_j$ 是第 $j$ 个 Key 的权重（无单位，$a_0+a_1+a_2=1$）。
+**其中：** $a$ 是长度 $N_k=3$ 的权重向量，$a_j$ 是第 $j$ 个 Key 的权重（无单位，$a_0+a_1+a_2=1$）。
 
 **怎么算出来：**
 
@@ -465,7 +465,7 @@ $$
 实现里会先减去最大分数 1.0607，三个指数变成 $0.7022$、$0.4931$、$1$，总和 $2.1953$，得到同样的 $[0.3199,0.2246,0.4555]$（见上一节的“稳定 softmax”）。
 $0.3199+0.2246+0.4555=1.0000$，满足归一化。
 
-**核对：**`attention_walkthrough()` 的 `probabilities`，由 `tests/test_ch01_numerical_walkthrough.py::test_attention_walkthrough` 检查权重之和为 1。
+**核对：** `attention_walkthrough()` 的 `probabilities`，由 `tests/test_ch01_numerical_walkthrough.py::test_attention_walkthrough` 检查权重之和为 1。
 
 第三步，用权重聚合 Value：
 
@@ -476,15 +476,15 @@ $$
 \end{aligned}
 $$
 
-**白话：**输出是三个 Value 行的加权平均：谁的权重大，输出就更像谁的 Value。
+**白话：** 输出是三个 Value 行的加权平均：谁的权重大，输出就更像谁的 Value。
 
-**其中：**$\mathrm{output}$ 是这个 Query 的 attention 输出，长度 $d_v=2$；$V_0,V_1,V_2$ 是上面 $V$ 的三行。
+**其中：** $\mathrm{output}$ 是这个 Query 的 attention 输出，长度 $d_v=2$；$V_0,V_1,V_2$ 是上面 $V$ 的三行。
 
-**怎么算出来：**按分量分别加权。第 0 个分量：$0.3199\times1.0+0.2246\times0.0+0.4555\times2.0=0.3199+0+0.9110=1.2309$；
+**怎么算出来：** 按分量分别加权。第 0 个分量：$0.3199\times1.0+0.2246\times0.0+0.4555\times2.0=0.3199+0+0.9110=1.2309$；
 第 1 个分量：$0.3199\times0.0+0.2246\times2.0+0.4555\times1.0=0+0.4492+0.4555=0.9047$。
 没有单位；每个分量都落在对应 $V$ 列的最小值与最大值之间（第 0 列在 0 到 2 之间，第 1 列在 0 到 2 之间），因为权重非负且相加为 1。
 
-**核对：**`attention_walkthrough()` 的 `output` 与 `tests/test_ch01_numerical_walkthrough.py::test_attention_walkthrough` 的断言一致（约 `[1.2309, 0.9047]`），可直接运行 `examples/ch01_numerical_walkthrough.py` 复现。这里最容易混淆的
+**核对：** `attention_walkthrough()` 的 `output` 与 `tests/test_ch01_numerical_walkthrough.py::test_attention_walkthrough` 的断言一致（约 `[1.2309, 0.9047]`），可直接运行 `examples/ch01_numerical_walkthrough.py` 复现。这里最容易混淆的
 一点是：**Query/Key 决定权重，Value 决定被混合的内容。** Key 本身不会直接按权重
 相加成为 attention 输出。
 
@@ -518,9 +518,9 @@ query heads 共享较少的 KV heads，即 $H_{\mathrm{kv}}<H_q$。这样可以�
 也是容量公式必须使用 `num_key_value_heads` 而不是盲目使用
 `num_attention_heads` 的原因。
 
-**白话：**Query head 可以很多，但 Key/Value head 可以少：几个 Query head 共用同一份 K、V。共用得越多，要缓存的 K、V 就越少。
+**白话：** Query head 可以很多，但 Key/Value head 可以少：几个 Query head 共用同一份 K、V。共用得越多，要缓存的 K、V 就越少。
 
-**其中：**$H_q$ 是 Query head 数，$H_{\mathrm{kv}}$ 是 KV head 数；每个 KV head 被 $H_q/H_{\mathrm{kv}}$ 个 Query head 共享，这个比值必须是整数；
+**其中：** $H_q$ 是 Query head 数，$H_{\mathrm{kv}}$ 是 KV head 数；每个 KV head 被 $H_q/H_{\mathrm{kv}}$ 个 Query head 共享，这个比值必须是整数；
 $h$ 是 Query head 的序号（$0\le h<H_q$，本节局部字母）。
 
 **怎么算出来：**
@@ -532,7 +532,7 @@ $h$ 是 Query head 的序号（$0\le h<H_q$，本节局部字母）。
 教学数字算例：$H_q=8$、$H_{\mathrm{kv}}=2$，每组 $8/2=4$ 个；Query head 5 落在第 $\lfloor5\times2/8\rfloor=\lfloor1.25\rfloor=1$ 组，读 KV head 1；
 Query head 0 到 3 读 KV head 0。要缓存的 K/V 只有普通 Multi-Head 的 $H_{\mathrm{kv}}/H_q=2/8=1/4$（后面的容量公式把这一点换算成字节）。
 
-**核对：**通用 `Attention.__init__`（`vllm/model_executor/layers/attention/attention.py`）在构造时断言 `num_heads % num_kv_heads == 0`；Triton backend 的 `TritonAttentionImpl.__init__`（`vllm/v1/attention/backends/triton_attn.py`）计算 `num_queries_per_kv = self.num_heads // self.num_kv_heads`，在 `kernel_unified_attention`（`vllm/v1/attention/ops/triton_unified_attention.py`）中第 `kv_head_idx` 号 KV head 对应的 Query head 序号正是 `kv_head_idx * num_queries_per_kv + (0 … num_queries_per_kv-1)`，即上面的“连续分组”。表中的形状来自 `Attention.forward` 的 `view(-1, self.num_heads, self.head_size)`、`view(-1, self.num_kv_heads, self.head_size)`、`view(-1, self.num_kv_heads, self.head_size_v)` 以及输出宽度 `self.num_heads * self.head_size_v`。`LlamaAttention.__init__`（`vllm/model_executor/models/llama.py`）在 TP 下按路数切分：`self.num_heads = self.total_num_heads // tp_size`、`self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)`。
+**核对：** 通用 `Attention.__init__`（`vllm/model_executor/layers/attention/attention.py`）在构造时断言 `num_heads % num_kv_heads == 0`；Triton backend 的 `TritonAttentionImpl.__init__`（`vllm/v1/attention/backends/triton_attn.py`）计算 `num_queries_per_kv = self.num_heads // self.num_kv_heads`，在 `kernel_unified_attention`（`vllm/v1/attention/ops/triton_unified_attention.py`）中第 `kv_head_idx` 号 KV head 对应的 Query head 序号正是 `kv_head_idx * num_queries_per_kv + (0 … num_queries_per_kv-1)`，即上面的“连续分组”。表中的形状来自 `Attention.forward` 的 `view(-1, self.num_heads, self.head_size)`、`view(-1, self.num_kv_heads, self.head_size)`、`view(-1, self.num_kv_heads, self.head_size_v)` 以及输出宽度 `self.num_heads * self.head_size_v`。`LlamaAttention.__init__`（`vllm/model_executor/models/llama.py`）在 TP 下按路数切分：`self.num_heads = self.total_num_heads // tp_size`、`self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)`。
 
 ```mermaid
 flowchart LR
@@ -591,14 +591,14 @@ softmax 后概率近似为 0。并行计算所有位置不等于允许看到未�
 $S-1$ 行读取 $S$ 个，总数为 $1+2+\cdots+S=\frac{S(S+1)}{2}$。这就是 causal prefill 中
 attention score 数量呈二次增长的来源。
 
-**白话：**causal 下每一行只数“可见”的格子，总数大约是整张 $S\times S$ 表的一半。
+**白话：** causal 下每一行只数“可见”的格子，总数大约是整张 $S\times S$ 表的一半。
 
-**其中：**$S$ 是序列长度（token 数），也是表的行数和列数；第 $i$ 行（$i=0,\dots,S-1$）有 $i+1$ 个可见位置。
+**其中：** $S$ 是序列长度（token 数），也是表的行数和列数；第 $i$ 行（$i=0,\dots,S-1$）有 $i+1$ 个可见位置。
 
-**怎么算出来：**把求和正着写一遍、倒着写一遍，上下对齐相加：每一列的和都是 $S+1$，共 $S$ 列，所以两倍的总数是 $S(S+1)$，总数是 $\frac{S(S+1)}{2}$。
+**怎么算出来：** 把求和正着写一遍、倒着写一遍，上下对齐相加：每一列的和都是 $S+1$，共 $S$ 列，所以两倍的总数是 $S(S+1)$，总数是 $\frac{S(S+1)}{2}$。
 算例：$S=4$ 时 $1+2+3+4=10$，公式给出 $4\times5/2=10$；数上面表里的“可见”格子也是 $1+2+3+4=10$，而整张表有 $4\times4=16$ 格。
 
-**核对：**上面的可见性表和 `figures/causal-mask.svg` 的下三角；随书 `attention_score_counts()`（`examples/ch01_minimal_inference.py`）逐步求的就是这个和（1.7 节“计算量直觉”）。
+**核对：** 上面的可见性表和 `figures/causal-mask.svg` 的下三角；随书 `attention_score_counts()`（`examples/ch01_minimal_inference.py`）逐步求的就是这个和（1.7 节“计算量直觉”）。
 
 ### 只有 token 含义还不够
 
@@ -621,9 +621,9 @@ x_0 \\ x_1
 \end{bmatrix}
 $$
 
-**白话：**把一对数当成平面上的一个点，绕原点转 $\theta$ 角。位置越靠后，转得越多；旋转不改变点到原点的距离，所以只把位置写进了方向，没有改变向量的“强度”。
+**白话：** 把一对数当成平面上的一个点，绕原点转 $\theta$ 角。位置越靠后，转得越多；旋转不改变点到原点的距离，所以只把位置写进了方向，没有改变向量的“强度”。
 
-**其中：**$(x_0,x_1)$ 是 Query 或 Key 向量里的一对分量（本节局部字母），$(x'_0,x'_1)$ 是旋转后的值，$\theta$ 是旋转角（弧度）。
+**其中：** $(x_0,x_1)$ 是 Query 或 Key 向量里的一对分量（本节局部字母），$(x'_0,x'_1)$ 是旋转后的值，$\theta$ 是旋转角（弧度）。
 一个 head 的 $d_h$ 维向量被分成 $d_h/2$ 对，第 $j$ 对（$j=0,\dots,d_h/2-1$，局部下标）在位置 $\mathrm{pos}$ 的旋转角是
 
 $$
@@ -653,7 +653,7 @@ $x'_0=1\times0-0\times1=0$，$x'_1=1\times1+0\times0=1$，得到 $(0,1)$；长�
 算例三（相对位置，教学数字：取每个位置转 $90^\circ$）：$q=k=(1,0)$。Query 在位置 2、Key 在位置 0：Query 转 $180^\circ$ 得 $(-1,0)$，Key 不转，点积 $-1$；
 Query 在位置 5、Key 在位置 3：Query 转 $450^\circ$（等于 $90^\circ$）得 $(0,1)$，Key 转 $270^\circ$ 得 $(0,-1)$，点积 $-1$。两种情形位置差都是 2，点积相同，与绝对位置无关。
 
-**核对：**`LlamaAttention._init_rotary_emb`（`vllm/model_executor/models/llama.py`）固定传 `is_neox_style=True`，前向在切分出 Q、K 后立即调用 `self.rotary_emb`（完整顺序见 1.9 节）。`get_rope`（`vllm/model_executor/layers/rotary_embedding/__init__.py`）读取 `rope_theta`（缺省 `10000`），`rotary_dim` 优先取 `rope_dim`，否则按 `int(head_size * partial_rotary_factor)` 计算（`partial_rotary_factor` 缺省 `1.0`）。频率与缓存表由 `RotaryEmbeddingBase._compute_inv_freq`（由 `RotaryEmbedding` 继承）与 `_compute_cos_sin_cache`（`vllm/model_executor/layers/rotary_embedding/base.py`）预先算好；旋转计算在 `ApplyRotaryEmb.forward_static`（`vllm/model_executor/layers/rotary_embedding/common.py`）中将 neox 风格向量切成前后两半 `x1, x2`，算出 `o1 = x1 * cos - x2 * sin`、`o2 = x2 * cos + x1 * sin`。
+**核对：** `LlamaAttention._init_rotary_emb`（`vllm/model_executor/models/llama.py`）固定传 `is_neox_style=True`，前向在切分出 Q、K 后立即调用 `self.rotary_emb`（完整顺序见 1.9 节）。`get_rope`（`vllm/model_executor/layers/rotary_embedding/__init__.py`）读取 `rope_theta`（缺省 `10000`），`rotary_dim` 优先取 `rope_dim`，否则按 `int(head_size * partial_rotary_factor)` 计算（`partial_rotary_factor` 缺省 `1.0`）。频率与缓存表由 `RotaryEmbeddingBase._compute_inv_freq`（由 `RotaryEmbedding` 继承）与 `_compute_cos_sin_cache`（`vllm/model_executor/layers/rotary_embedding/base.py`）预先算好；旋转计算在 `ApplyRotaryEmb.forward_static`（`vllm/model_executor/layers/rotary_embedding/common.py`）中将 neox 风格向量切成前后两半 `x1, x2`，算出 `o1 = x1 * cos - x2 * sin`、`o2 = x2 * cos + x1 * sin`。
 也就是说 Llama 在 vLLM 里配对的是第 $j$ 维和第 $j+d_h/2$ 维；随书 `rotate_pairs()`（`examples/ch01_minimal_inference.py`）为了直观采用相邻两维配对，两者只是维度排列不同，旋转数学完全一致。上游测试见 `tests/kernels/core/test_rotary_embedding.py`。
 
 ```mermaid
@@ -683,16 +683,16 @@ $$
 i_{\mathrm{next}} = \operatorname*{arg\,max}_{i} z_i
 $$
 
-**白话：**挑分数最高的那个候选，不做任何随机选择。
+**白话：** 挑分数最高的那个候选，不做任何随机选择。
 
-**其中：**$z_i$ 是候选 $i$ 的 logit，$i$ 遍历 $0,\dots,\lvert\mathcal V\rvert-1$；$\operatorname*{arg\,max}$ 返回使 $z_i$ 最大的下标 $i$（而不是最大值本身）；
+**其中：** $z_i$ 是候选 $i$ 的 logit，$i$ 遍历 $0,\dots,\lvert\mathcal V\rvert-1$；$\operatorname*{arg\,max}$ 返回使 $z_i$ 最大的下标 $i$（而不是最大值本身）；
 $i_{\mathrm{next}}$ 是选中的 token ID，无单位。
 
-**怎么算出来：**从头到尾扫描一遍，记住当前最大的分数和它的下标，遇到更大的就更新；扫完得到的下标就是 $i_{\mathrm{next}}$。
+**怎么算出来：** 从头到尾扫描一遍，记住当前最大的分数和它的下标，遇到更大的就更新；扫完得到的下标就是 $i_{\mathrm{next}}$。
 算例：$z=[4,2,1,0]$ 时最大分数是 4，下标 0，所以 $i_{\mathrm{next}}=0$（后文 temperature 一节里的候选 A）。
 如果两个分数并列最大，公式本身没有规定选谁，要看实现的并列处理规则。
 
-**核对：**随书 `sample_logits()`（`examples/ch01_minimal_inference.py`）在 `temperature == 0` 时直接 `max(range(len(logits)), key=logits.__getitem__)`，并列时取下标最小的；`tests/test_ch01_minimal_inference.py::test_temperature_zero_is_greedy` 检查这一分支。
+**核对：** 随书 `sample_logits()`（`examples/ch01_minimal_inference.py`）在 `temperature == 0` 时直接 `max(range(len(logits)), key=logits.__getitem__)`，并列时取下标最小的；`tests/test_ch01_minimal_inference.py::test_temperature_zero_is_greedy` 检查这一分支。
 vLLM GPU 路径的 `gumbel_noised_argmax`（`vllm/v1/worker/gpu/sample/gumbel.py`）在 `temp == 0.0` 时不加噪声，直接退化为普通 argmax（CPU 路径语义一致）；`SamplingParams.__post_init__`（`vllm/sampling_params.py`）会在 `temperature < _SAMPLING_EPS`（`1e-5`）时按 greedy 处理（因 $0<\tau<10^{-2}$ 已先被抬到 $10^{-2}$，实际走到 greedy 的只有 `temperature == 0`，详见 1.9 节第七步）。
 
 给定完全相同的 logits 和并列值处理规则，greedy 总会选择同一项；但不同硬件或 batch
@@ -707,9 +707,9 @@ $$
 p_i(\tau) = \frac{\exp(z_i/\tau)}{\sum_j \exp(z_j/\tau)}, \qquad \tau>0
 $$
 
-**白话：**先把所有 logit 都除以同一个正数 $\tau$ 再做 softmax：$\tau$ 小于 1 时分数差距被放大，分布更尖锐；大于 1 时差距被压平，分布更平。
+**白话：** 先把所有 logit 都除以同一个正数 $\tau$ 再做 softmax：$\tau$ 小于 1 时分数差距被放大，分布更尖锐；大于 1 时差距被压平，分布更平。
 
-**其中：**$\tau$ 是无单位的温度参数（$\tau>0$），与前面表示 token 数的 `T`（形状 `[T,D]` 的第 0 维）无关，所以本书把温度写成 $\tau$；
+**其中：** $\tau$ 是无单位的温度参数（$\tau>0$），与前面表示 token 数的 `T`（形状 `[T,D]` 的第 0 维）无关，所以本书把温度写成 $\tau$；
 $p_i(\tau)$ 是温度为 $\tau$ 时候选 $i$ 的概率；输入和输出都是长度 $\lvert\mathcal V\rvert$ 的向量。本公式只适用于 $\tau>0$。
 
 **怎么算出来：**
@@ -723,7 +723,7 @@ $p_i(\tau)$ 是温度为 $\tau$ 时候选 $i$ 的概率；输入和输出都是�
 $\tau=1$ 时 $z/\tau=[4,2,1,0]$，指数约 $54.60$、$7.389$、$2.718$、$1$，总和约 $65.71$，A 为 $83.10\%$；
 $\tau=2$ 时 $z/\tau=[2,1,0.5,0]$，指数约 $7.389$、$2.718$、$1.649$、$1$，总和约 $12.76$，A 为 $57.93\%$。下面的表就是这样一列列算出来的。
 
-**核对：**vLLM GPU 路径的 `_temperature_kernel`（`vllm/v1/worker/gpu/sample/gumbel.py`）逐元素执行 `logits = logits / temperature`，遇到 `temperature` 为 `0.0` 或 `1.0` 时直接跳过不改 logits（避免除以 0）；`SamplingParams`（`vllm/sampling_params.py`）把落在 $(0,0.01)$ 的 `temperature` 抬高到 `0.01`，并在 `_verify_args` 中要求其有限、非负且不超过 `2.0`。随书表格由 `temperature_rows()`（`examples/ch01_numerical_walkthrough.py`）生成，`tests/test_ch01_numerical_walkthrough.py::test_temperature_distributions_sum_to_one` 检查每组概率之和为 1。
+**核对：** vLLM GPU 路径的 `_temperature_kernel`（`vllm/v1/worker/gpu/sample/gumbel.py`）逐元素执行 `logits = logits / temperature`，遇到 `temperature` 为 `0.0` 或 `1.0` 时直接跳过不改 logits（避免除以 0）；`SamplingParams`（`vllm/sampling_params.py`）把落在 $(0,0.01)$ 的 `temperature` 抬高到 `0.01`，并在 `_verify_args` 中要求其有限、非负且不超过 `2.0`。随书表格由 `temperature_rows()`（`examples/ch01_numerical_walkthrough.py`）生成，`tests/test_ch01_numerical_walkthrough.py::test_temperature_distributions_sum_to_one` 检查每组概率之和为 1。
 
 - `0 < τ < 1`：差距被放大，分布更尖锐。
 - `τ > 1`：差距被压平，选择更多样。
@@ -759,9 +759,9 @@ C: 0.0414
 D: 0.0152
 ```
 
-**白话：**top-k 按个数截断，top-p 按累计概率截断；留下来的候选重新归一化，被排除的概率变成 0。
+**白话：** top-k 按个数截断，top-p 按累计概率截断；留下来的候选重新归一化，被排除的概率变成 0。
 
-**其中：**$\mathrm{top\_k}$ 是保留的候选个数；$\mathrm{top\_p}\in(0,1]$ 是累计概率阈值；$p_i$ 是候选 $i$ 在温度处理之后的概率；重新归一化后的概率是 $p_i/\sum_{j\in\mathrm{kept}}p_j$，其中 $\mathrm{kept}$ 是保留下来的候选集合，$j$ 遍历它。
+**其中：** $\mathrm{top\_k}$ 是保留的候选个数；$\mathrm{top\_p}\in(0,1]$ 是累计概率阈值；$p_i$ 是候选 $i$ 在温度处理之后的概率；重新归一化后的概率是 $p_i/\sum_{j\in\mathrm{kept}}p_j$，其中 $\mathrm{kept}$ 是保留下来的候选集合，$j$ 遍历它。
 
 **怎么算出来：**
 
@@ -771,7 +771,7 @@ D: 0.0152
 - $\tau=2$ 时概率是 $[57.93\%,\ 21.31\%,\ 12.93\%,\ 7.84\%]$：A+B 只有 $57.93\%+21.31\%=79.24\%<90\%$，还要加入 C，累计 $92.17\%\ge90\%$，所以保留 A、B、C。
   这说明 temperature 会间接改变 nucleus 的候选数量。
 
-**核对：**随书 `sample_logits()`（`examples/ch01_minimal_inference.py`）先按降序累加概率取 nucleus、再按 `top_k` 截断并归一化，是便于阅读的教学写法；vLLM 的真实过滤顺序与并列规则如下。
+**核对：** 随书 `sample_logits()`（`examples/ch01_minimal_inference.py`）先按降序累加概率取 nucleus、再按 `top_k` 截断并归一化，是便于阅读的教学写法；vLLM 的真实过滤顺序与并列规则如下。
 
 在 vLLM 中，同一 batch 内每行请求各自持有 `top_k` 与 `top_p`（`SamplingStates.add_request` 将 `top_k <= 0` 或大于词表的值规范为 `vocab_size` 表示“未启用”，`top_p = 1.0` 表示“未启用”）。每步采样时，`SamplingStates.get_top_k_top_p`（`vllm/v1/worker/gpu/sample/states.py`）先检查整批是否有任意请求启用了 `top_k` 或 `top_p`，再交给 `apply_top_k_top_p`（`vllm/v1/sample/ops/topk_topp_sampler.py`）按平台分发：
 
@@ -931,9 +931,9 @@ T = 4 + 1 + 2 = 7
 hidden_states.shape = [7, D]
 ```
 
-**白话：**把三个请求本 step 要算的 token 首尾相接排成一行，$T$ 是这一行的总长度；再用“每个请求从哪里开始”和“每个请求现在一共多长”两组数字，把请求边界补回来。
+**白话：** 把三个请求本 step 要算的 token 首尾相接排成一行，$T$ 是这一行的总长度；再用“每个请求从哪里开始”和“每个请求现在一共多长”两组数字，把请求边界补回来。
 
-**其中：**$N_{q,r}$ 是请求 $r$ 本 step 的 query token 数（表中的“本 step 新计算 token”）；$N_{\mathrm{ctx},r}$ 是它已有的上下文 token 数（表中的“已有上下文长度”，源码里的 `num_computed_tokens`）；
+**其中：** $N_{q,r}$ 是请求 $r$ 本 step 的 query token 数（表中的“本 step 新计算 token”）；$N_{\mathrm{ctx},r}$ 是它已有的上下文 token 数（表中的“已有上下文长度”，源码里的 `num_computed_tokens`）；
 $S_r$ 是请求 $r$ 本 step 之后的序列长度；$\mathrm{qsl}_r$ 是 `query_start_loc[r]`，请求 $r$ 的 query 在展平 batch 里的起点；$r=0,1,2$ 是请求序号。
 
 **怎么算出来：**
@@ -943,7 +943,7 @@ $S_r$ 是请求 $r$ 本 step 之后的序列长度；$\mathrm{qsl}_r$ 是 `query
 3. 序列长度：已有上下文加本步新 token，$S_r=N_{\mathrm{ctx},r}+N_{q,r}$，得 $0+4=4$、$37+1=38$、$100+2=102$，即 `[4,38,102]`；
 4. 每个 token 的位置：请求 $r$ 的第 $k$ 个新 token（$k$ 从 0 起）位置是 $N_{\mathrm{ctx},r}+k$，所以 R1 的位置是 37，R2 的是 100、101，与上面 `input_ids` 里的 `r1t37`、`r2t100`、`r2t101` 一致。
 
-**核对：**`GPUModelRunner.prepare_inputs`（`vllm/v1/worker/gpu/model_runner.py`）对 `num_scheduled_tokens_np` 做前缀和 `np.cumsum(..., out=query_start_loc_np[1 : num_reqs + 1])`（第 0 项为 0）；`_prepare_pos_seq_lens_kernel`（`vllm/v1/worker/gpu/input_batch.py`）则按 `seq_len = num_computed_tokens + query_len` 算出各请求的当前序列长度。
+**核对：** `GPUModelRunner.prepare_inputs`（`vllm/v1/worker/gpu/model_runner.py`）对 `num_scheduled_tokens_np` 做前缀和 `np.cumsum(..., out=query_start_loc_np[1 : num_reqs + 1])`（第 0 项为 0）；`_prepare_pos_seq_lens_kernel`（`vllm/v1/worker/gpu/input_batch.py`）则按 `seq_len = num_computed_tokens + query_len` 算出各请求的当前序列长度。
 
 仅凭这 7 个 token 无法恢复请求边界，因此还必须有：
 
@@ -1032,9 +1032,9 @@ $q_{t+1}$，不需要读取历史 $q_t$。相反，历史 $k_t,v_t$ 会在未来
 的查询中继续使用，因此值得跨 step 保存。Q 在当前计算内可能被多次使用或暂存，
 “不长期缓存历史 Q”不表示它只能读取一次，也不限制调试或其他算法保存中间结果。
 
-**白话：**每个位置的输出只需要“自己的 Query”和“所有可见位置的 Key、Value”；旧位置的 Query 用完就没用了，旧位置的 Key、Value 却会被之后每个新位置反复读到。
+**白话：** 每个位置的输出只需要“自己的 Query”和“所有可见位置的 Key、Value”；旧位置的 Query 用完就没用了，旧位置的 Key、Value 却会被之后每个新位置反复读到。
 
-**其中：**$t$ 是位置序号（本章局部字母，从 0 起）；$q_t$ 是位置 $t$ 的 Query，$k_j$、$v_j$ 是位置 $j$ 的 Key、Value；位置 $t$ 的输出是 $\sum_{j\le t}a_jv_j$，权重 $a_j$ 是 softmax 之后 $q_t$ 对第 $j$ 个 Key 的权重，打分为 $q_t\cdot k_j/\sqrt{d_h}$。
+**其中：** $t$ 是位置序号（本章局部字母，从 0 起）；$q_t$ 是位置 $t$ 的 Query，$k_j$、$v_j$ 是位置 $j$ 的 Key、Value；位置 $t$ 的输出是 $\sum_{j\le t}a_jv_j$，权重 $a_j$ 是 softmax 之后 $q_t$ 对第 $j$ 个 Key 的权重，打分为 $q_t\cdot k_j/\sqrt{d_h}$。
 
 **怎么算出来：**
 
@@ -1043,7 +1043,7 @@ $q_{t+1}$，不需要读取历史 $q_t$。相反，历史 $k_t,v_t$ 会在未来
 3. 算例：4 个 token 的 prompt（位置 0 到 3）生成第 5 个 token（位置 4）时，需要 $q_4$ 和 $k_0,\dots,k_4$、$v_0,\dots,v_4$；再下一步需要 $q_5$ 和 $k_0,\dots,k_5$、$v_0,\dots,v_5$。
    整个过程里没有任何一步重新用到 $q_0,\dots,q_3$，而 $k_0,v_0$ 在每一步都被读取。
 
-**核对：**模型侧把当前 step 的 `q, k, v` 交给通用 `Attention` 层（完整调用链见 1.9 节），由 `Attention` 把新 K/V 写入缓存并读取历史 K/V；缓存的对象只有 K 和 V，没有为历史 Q 分配缓存。
+**核对：** 模型侧把当前 step 的 `q, k, v` 交给通用 `Attention` 层（完整调用链见 1.9 节），由 `Attention` 把新 K/V 写入缓存并读取历史 K/V；缓存的对象只有 K 和 V，没有为历史 Q 分配缓存。
 
 [源码] `vllm/model_executor/layers/attention/attention.py` - `Attention.forward`、`unified_kv_cache_update`
 
@@ -1059,9 +1059,9 @@ $\frac{S(S+1)}{2}$ 次。带缓存的一个 decode token 只新增约 $S$ 次点
 缓存路径 QK 次数: 12720
 ```
 
-**白话：**没有缓存时，每生成一个 token 都把当前整条序列重新算一遍；有缓存时，prompt 只算一次，之后每步只让新 token 的 Query 去和已有的 Key 做点积。这里数的就是这两种做法的 QK 点积次数。
+**白话：** 没有缓存时，每生成一个 token 都把当前整条序列重新算一遍；有缓存时，prompt 只算一次，之后每步只让新 token 的 Query 去和已有的 Key 做点积。这里数的就是这两种做法的 QK 点积次数。
 
-**其中：**$N_{\mathrm{prompt}}=128$、$N_{\mathrm{out}}=32$ 是本章最小实验的教学数字；$S$ 是某一次计算时的序列长度（token）。第一个输出 token 来自 prefill 的 logits，所以共有 1 次长度 128 的计算加 31 次 decode。
+**其中：** $N_{\mathrm{prompt}}=128$、$N_{\mathrm{out}}=32$ 是本章最小实验的教学数字；$S$ 是某一次计算时的序列长度（token）。第一个输出 token 来自 prefill 的 logits，所以共有 1 次长度 128 的计算加 31 次 decode。
 
 **怎么算出来：**
 
@@ -1071,7 +1071,7 @@ $\frac{S(S+1)}{2}$ 次。带缓存的一个 decode token 只新增约 $S$ 次点
    共 $31\times(129+159)/2=31\times144=4464$ 次；合计 $8256+4464=12720$；
 3. 比值 $333136/12720\approx26.2$。
 
-**核对：**`attention_score_counts(128, 32)`（`examples/ch01_minimal_inference.py`）按上面两条逐项求和，运行 `python3 examples/ch01_minimal_inference.py` 打印 `no-cache=333136, cached=12720`（见 1.8 节）。
+**核对：** `attention_score_counts(128, 32)`（`examples/ch01_minimal_inference.py`）按上面两条逐项求和，运行 `python3 examples/ch01_minimal_inference.py` 打印 `no-cache=333136, cached=12720`（见 1.8 节）。
 
 这里的数字只统计教学模型中的 QK score，不包含 QKV projection、MLP、kernel launch、
 显存访问和 batch 效率，不能当作 26 倍端到端加速结论。
@@ -1085,7 +1085,7 @@ $$
 M_{\mathrm{tok}} = L(H_kd_k + H_vd_v)\,b_{\mathrm{elem}}
 $$
 
-**白话：**生成并缓存一个 token，要在每一层各存下它的 K 和 V；这个公式数的就是“一个 token 的 K、V 一共占多少字节”。
+**白话：** 生成并缓存一个 token，要在每一层各存下它的 K 和 V；这个公式数的就是“一个 token 的 K、V 一共占多少字节”。
 
 **其中：**
 
@@ -1103,7 +1103,7 @@ $$
 
 单位检查：元素数 × byte/元素 = byte，每个 token 各存一份，所以是 byte/token。
 
-**核对：**vLLM 的 `AttentionSpec`（`vllm/v1/kv_cache_interface.py`）只有一个 `num_kv_heads`，K 与 V 的宽度分别是 `head_size`、`head_size_v`（`head_size_v` 缺省等于 `head_size`）；通过 `AttentionSpec.state_content_size_bytes` 与 `KVCacheSpec.unpadded_page_size_bytes`，一个标准密集 attention page 的未填充字节数为 `num_heads * num_states * (head_size + head_size_v) * get_dtype_size(dtype)`（其中 `tokens_per_state=1` 时 `num_states` 等于 `block_size`）。除以 `block_size` 就是一层一个 token 的字节数 $H_{\mathrm{kv}}(d_k+d_v)\,b_{\mathrm{elem}}$，再乘 $L$ 层即得上式（$H_k=H_v=H_{\mathrm{kv}}$；上式允许 $H_k\ne H_v$ 是更一般的写法）。
+**核对：** vLLM 的 `AttentionSpec`（`vllm/v1/kv_cache_interface.py`）只有一个 `num_kv_heads`，K 与 V 的宽度分别是 `head_size`、`head_size_v`（`head_size_v` 缺省等于 `head_size`）；通过 `AttentionSpec.state_content_size_bytes` 与 `KVCacheSpec.unpadded_page_size_bytes`，一个标准密集 attention page 的未填充字节数为 `num_heads * num_states * (head_size + head_size_v) * get_dtype_size(dtype)`（其中 `tokens_per_state=1` 时 `num_states` 等于 `block_size`）。除以 `block_size` 就是一层一个 token 的字节数 $H_{\mathrm{kv}}(d_k+d_v)\,b_{\mathrm{elem}}$，再乘 $L$ 层即得上式（$H_k=H_v=H_{\mathrm{kv}}$；上式允许 $H_k\ne H_v$ 是更一般的写法）。
 
 普通 Llama 类 attention 中 Key/Value 通常拥有相同的 head 数和 head size，于是简化为：
 
@@ -1111,14 +1111,14 @@ $$
 M_{\mathrm{tok}} = 2LH_{\mathrm{kv}}d_h\,b_{\mathrm{elem}}
 $$
 
-**白话：**K 和 V 一样大，所以把括号里的两项合并成“2 倍”。
+**白话：** K 和 V 一样大，所以把括号里的两项合并成“2 倍”。
 
-**其中：**$H_{\mathrm{kv}}$ 是 KV head 数，$d_h$ 是单 head 宽度；前面的 $2$ 表示 K 和 V 两份；其余符号同上式。
+**其中：** $H_{\mathrm{kv}}$ 是 KV head 数，$d_h$ 是单 head 宽度；前面的 $2$ 表示 K 和 V 两份；其余符号同上式。
 
-**怎么算出来：**在上式里令 $H_k=H_v=H_{\mathrm{kv}}$、$d_k=d_v=d_h$：$L(H_{\mathrm{kv}}d_h+H_{\mathrm{kv}}d_h)\,b_{\mathrm{elem}}=2LH_{\mathrm{kv}}d_h\,b_{\mathrm{elem}}$。
+**怎么算出来：** 在上式里令 $H_k=H_v=H_{\mathrm{kv}}$、$d_k=d_v=d_h$：$L(H_{\mathrm{kv}}d_h+H_{\mathrm{kv}}d_h)\,b_{\mathrm{elem}}=2LH_{\mathrm{kv}}d_h\,b_{\mathrm{elem}}$。
 代入 $L=32$、$H_{\mathrm{kv}}=8$、$d_h=128$、$b_{\mathrm{elem}}=2$：$2\times32\times8\times128\times2=131072\ \mathrm{byte/token}$（下面的算例逐步展开）。
 
-**核对：**与下面两个算例一致；这是普通 K/V 张量的情形，MLA 等压缩缓存不在这两个式子之内（见下文）。
+**核对：** 与下面两个算例一致；这是普通 K/V 张量的情形，MLA 等压缩缓存不在这两个式子之内（见下文）。
 
 上述两式都以逐层保存普通 K/V 张量为前提。通用 `Attention` 接口允许 `head_size_v`
 与 `head_size` 不同，此时应使用第一式，不能机械套用 `2×` 简式。
@@ -1140,9 +1140,9 @@ M_{2048} &= (2048\,\mathrm{token})\,M_{\mathrm{tok}} = 1\,\mathrm{GiB}.
 \end{aligned}
 $$
 
-**白话：**每个 token 要存 512 KiB，2048 个 token 就是整整 1 GiB。
+**白话：** 每个 token 要存 512 KiB，2048 个 token 就是整整 1 GiB。
 
-**其中：**$M_{2048}$ 是 2048 个 token 的 KV 总字节数；$1\,\mathrm{KiB}=2^{10}$ byte，$1\,\mathrm{MiB}=2^{20}$ byte，$1\,\mathrm{GiB}=2^{30}$ byte；其余符号同上。
+**其中：** $M_{2048}$ 是 2048 个 token 的 KV 总字节数；$1\,\mathrm{KiB}=2^{10}$ byte，$1\,\mathrm{MiB}=2^{20}$ byte，$1\,\mathrm{GiB}=2^{30}$ byte；其余符号同上。
 
 **怎么算出来：**
 
@@ -1150,7 +1150,7 @@ $$
 2. 换算单位：$524288/1024=512$，即 512 KiB/token；
 3. 2048 个 token：$2048\times524288=1073741824=2^{30}$ byte，正好 1 GiB。单位检查：token × byte/token = byte。
 
-**核对：**与第一个通式、简式的代入一致；这个算例是 KV head 数等于 Query head 数（普通 Multi-Head）时的上界，下面的 GQA 算例是同一模型换成 8 个 KV head。
+**核对：** 与第一个通式、简式的代入一致；这个算例是 KV head 数等于 Query head 数（普通 Multi-Head）时的上界，下面的 GQA 算例是同一模型换成 8 个 KV head。
 
 若同样模型采用 8 个 KV heads 的 GQA：
 
@@ -1163,14 +1163,14 @@ M_{2048} &= (2048\,\mathrm{token})\,M_{\mathrm{tok}} = 256\,\mathrm{MiB}.
 \end{aligned}
 $$
 
-**白话：**KV head 从 32 个减到 8 个，每个 token 的字节数也降到 1/4。
+**白话：** KV head 从 32 个减到 8 个，每个 token 的字节数也降到 1/4。
 
-**其中：**符号同上，只有 $H_{\mathrm{kv}}$ 从 32 变成 8，其余（$L=32$、$d_h=128$、$b_{\mathrm{elem}}=2$）不变。
+**其中：** 符号同上，只有 $H_{\mathrm{kv}}$ 从 32 变成 8，其余（$L=32$、$d_h=128$、$b_{\mathrm{elem}}=2$）不变。
 
-**怎么算出来：**$2\times32=64$，$64\times8=512$，$512\times128=65536$，$65536\times2=131072$ byte/token $=131072/1024=128$ KiB/token；
+**怎么算出来：** $2\times32=64$，$64\times8=512$，$512\times128=65536$，$65536\times2=131072$ byte/token $=131072/1024=128$ KiB/token；
 $2048\times131072=268435456=2^{28}$ byte $=256\,\mathrm{MiB}$。比值 $8/32=1/4$：$M_{\mathrm{tok}}$ 与 $H_{\mathrm{kv}}$ 成正比，其他因子都没变，所以 $128/512=1/4$，$256\,\mathrm{MiB}/1\,\mathrm{GiB}=1/4$。
 
-**核对：**与上一个算例相差正好 $8/32$ 倍；32 层、8 个 KV head、head size 128 只是本章选用的教学配置，真实模型的取值要读各自的配置文件。
+**核对：** 与上一个算例相差正好 $8/32$ 倍；32 层、8 个 KV head、head size 128 只是本章选用的教学配置，真实模型的取值要读各自的配置文件。
 
 令 $S_r$ 为请求 $r$ 缓存的 token 数，$M_{\mathrm{total}}$ 为总字节数。把公式
 扩展到并发请求：
@@ -1179,15 +1179,15 @@ $$
 M_{\mathrm{total}} \approx M_{\mathrm{tok}} \sum_r S_r
 $$
 
-**白话：**每个请求缓存多少个 token，就乘上每 token 的字节数；所有请求加起来就是总量。
+**白话：** 每个请求缓存多少个 token，就乘上每 token 的字节数；所有请求加起来就是总量。
 
-**其中：**$r$ 遍历所有并发请求，$S_r$ 的单位是 token，$M_{\mathrm{tok}}$ 是 byte/token，所以 $M_{\mathrm{total}}$ 是 byte；用 $\approx$ 是因为下一节列出的 block 对齐、前缀共享等因素没有算进去。
+**其中：** $r$ 遍历所有并发请求，$S_r$ 的单位是 token，$M_{\mathrm{tok}}$ 是 byte/token，所以 $M_{\mathrm{total}}$ 是 byte；用 $\approx$ 是因为下一节列出的 block 对齐、前缀共享等因素没有算进去。
 
-**怎么算出来：**请求 $r$ 的 KV 是 $S_r$ 个 token 各 $M_{\mathrm{tok}}$ 字节，即 $S_rM_{\mathrm{tok}}$；各请求的 KV 互不重叠，加起来得 $\sum_rS_rM_{\mathrm{tok}}=M_{\mathrm{tok}}\sum_rS_r$。
+**怎么算出来：** 请求 $r$ 的 KV 是 $S_r$ 个 token 各 $M_{\mathrm{tok}}$ 字节，即 $S_rM_{\mathrm{tok}}$；各请求的 KV 互不重叠，加起来得 $\sum_rS_rM_{\mathrm{tok}}=M_{\mathrm{tok}}\sum_rS_r$。
 算例一：8 个请求平均各缓存 2,048 token，$8\times256\,\mathrm{MiB}=2\,\mathrm{GiB}$。
 算例二：1.6 节的三个请求序列长度是 $S=[4,38,102]$，共 $144$ token，用 GQA 的 $128\,\mathrm{KiB/token}$ 得 $144\times128\,\mathrm{KiB}=18432\,\mathrm{KiB}=18\,\mathrm{MiB}$。
 
-**核对：**这是没有计入 block 对齐和前缀共享的估算（对齐会让真实占用更大，前缀共享会让它更小）；真实的 KV block 数由第 05 章从 `KVCacheSpec` 反推。
+**核对：** 这是没有计入 block 对齐和前缀共享的估算（对齐会让真实占用更大，前缀共享会让它更小）；真实的 KV block 数由第 05 章从 `KVCacheSpec` 反推。
 
 仅基础 K/V 数值就已经如此；如果请求继续生成，缓存还会逐 token 增长。
 

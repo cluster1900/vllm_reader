@@ -40,35 +40,37 @@
 `draft` 表示章节正文、图解和无 GPU 实验已经形成，但真实 NVIDIA GPU 动态验证或独立
 人工复核仍待完成；`outline` 表示源码入口已建立，正文尚在扩写。
 
-## 对外阅读页（GitHub Pages）
+## 对外阅读页（GitHub Pages 在线阅读）
 
-项目首页已提供一套可直接发布的静态展示页：<https://cluster1900.github.io/vllm_reader/>。
-页面源码位于 [`docs/`](docs/)，不依赖构建工具；在 GitHub 仓库的 **Settings → Pages** 中将
-Source 设为 `Deploy from a branch`，选择 `main` 和 `/docs` 目录即可发布。首页包含封面、
-主调用链、十章目录、阅读路线、源码证据说明和作者信息；章节正文仍以仓库 Markdown 为唯一维护源。
+在线阅读站：<https://cluster1900.github.io/vllm_reader/>。
 
-## 构建 EPUB
+- 首页源码位于 [`docs/`](docs/)，每次推送到 `main` 分支后，[`.github/workflows/pages.yml`](.github/workflows/pages.yml) 会自动从仓库 Markdown 预渲染全书 10 章、阅读指南、术语表与符号表（内置全部矢量 SVG 图示与数学公式，不依赖外部 CDN），自动部署到 GitHub Pages 的 `read/` 路径。
+- 章节正文仍以仓库 Markdown 为唯一维护源，仓库中不提交生成的 SVG 或电子书二进制产物。
 
-项目将 Mermaid 图和 LaTeX 公式渲染为自包含 SVG，再由 Pandoc 生成 EPUB3：
+## 构建 EPUB、PDF 与离线 HTML
+
+项目先将全部 Mermaid 图和 LaTeX 公式渲染为自包含矢量 SVG，再共享同一份校验过的构建阶段输出 **EPUB3**、**A4 PDF**、**单文件离线 HTML** 与 **多页在线阅读站**：
 
 ```bash
 pnpm install --frozen-lockfile
-python3 scripts/build_epub.py
+python3 scripts/build_epub.py --keep-stage --workers 4
+python3 scripts/build_html.py --site-dir build/site --standalone-output dist/vllm-source-guide.html
+python3 scripts/build_pdf.py --output dist/vllm-source-guide.pdf
 ```
 
-构建还需要 Python 3、Pandoc、Node.js，以及 `epub/puppeteer-config.json` 中指定的浏览器。
-默认浏览器路径适用于 macOS 上的 Google Chrome；在其他机器上需改为本机可执行文件路径。
+构建需要 Python 3、Pandoc 3.9、Node.js 22 与 Google Chrome/Chromium（若 `epub/puppeteer-config.json` 中的路径在本机不存在，构建脚本会自动探测系统 `google-chrome`/`chromium`）；构建中文 A4 PDF 还需本机安装中文字体（Linux 推荐 `fonts-noto-cjk`）。
 
-封面使用 `epub/cover-imagegen.png`，由 imagegen 生成并作为 EPUB3 封面图片嵌入。
-默认产物为 `dist/vllm-source-guide.epub`。构建结束时会自动运行
-`scripts/check_epub.py`，检查 EPUB 容器、封面、目录和链接，并与 Markdown 逐项比对正文、表格、代码、图示与公式。
+- **EPUB3（`dist/vllm-source-guide.epub`）**：嵌入 `epub/cover-imagegen.png` 封面；构建结束自动运行 `scripts/check_epub.py`，检查容器、封面、目录和链接，并与 Markdown 逐项比对正文、表格、代码、图示与公式。
+- **A4 PDF（`dist/vllm-source-guide.pdf`）**：由 Chrome/Puppeteer 基于同一套预渲染 SVG 排版输出，包含整页封面、版权/基线页、可点击目录、PDF 层级书签、页眉与页码。
+- **单文件离线 HTML（`dist/vllm-source-guide.html`）**：内嵌封面与全部矢量 SVG，可直接离线双击打开浏览，支持目录筛选与深色模式。
+- 预构建好的 EPUB / PDF / 离线 HTML 电子书可从 [GitHub Releases](https://github.com/cluster1900/vllm_reader/releases/latest) 直接下载。
 
 全书还使用 `scripts/enrich_pedagogy.py` 维护教学提示。每章都包含针对目标读者的阅读
 方法，每张 Mermaid 图后都有读图说明；`scripts/check_book.py` 会检查这些内容没有遗漏。
 
 目标总篇幅约 560 页。页数是控制内容比例的估算，不是完成标准。
 
-EPUB 的正文来源为 [阅读指南](book/reading-guide.md)、10 个章节和术语表。
+EPUB / PDF / HTML 的正文来源统一为 [阅读指南](book/reading-guide.md)、10 个章节、术语表与符号约定。
 阅读指南不再硬编码在构建脚本中；仓库链接保留原文字，指向固定提交的 GitHub 页面，
 书内链接则指向对应章节。校验器检查顺序与内容，不能只靠段落数或字数判断一致。
 

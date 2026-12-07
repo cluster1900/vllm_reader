@@ -94,9 +94,9 @@ all-reduce 让双方都得到 `[4, 6]`；all-gather 得到拼接的 `[1, 2, 3, 4
 假设一份完整模型需要 70 GiB 权重，而单卡只有 48 GiB。增加 DP 不会解决问题，因为
 每个 DP engine 仍要持有完整模型。此时应优先考虑 TP、PP，或者对 MoE 使用 EP。
 
-**白话：**“放不放得下”是一道除法：先算每张卡要装多少权重，再和单卡显存比。
+**白话：** “放不放得下”是一道除法：先算每张卡要装多少权重，再和单卡显存比。
 
-**其中：**完整权重 70 GiB、单卡显存 48 GiB 是教学数字；TP 把层内权重切成 $\mathrm{TP}$ 份，
+**其中：** 完整权重 70 GiB、单卡显存 48 GiB 是教学数字；TP 把层内权重切成 $\mathrm{TP}$ 份，
 所以每卡权重约为 $70\ \mathrm{GiB}/\mathrm{TP}$（“约”是因为 LayerNorm 权重等小张量每个 rank 上都有完整一份）；
 DP 不切权重，每个 DP engine 的每张卡仍是 70 GiB。
 
@@ -107,7 +107,7 @@ DP 不切权重，每个 DP engine 的每张卡仍是 70 GiB。
 | 单卡，或 TP=1 只加 DP | $70\ \mathrm{GiB}$ | 超出 $70-48=22\ \mathrm{GiB}$ | 放不下 |
 | TP=2 | $70/2=35\ \mathrm{GiB}$ | 还剩 $48-35=13\ \mathrm{GiB}$ | 权重放得下；13 GiB 还要装 KV Cache、激活和 CUDA Graph（第 05、08 章） |
 
-**核对：**这是教学数字。TP 按维切权重的规则见 §9.5；当模型 KV head 数少于 TP 时，K/V 投影会复制而非切分，所以“约”会进一步打折扣（见 `LlamaAttention.__init__`，`vllm/model_executor/models/llama.py`）。
+**核对：** 这是教学数字。TP 按维切权重的规则见 §9.5；当模型 KV head 数少于 TP 时，K/V 投影会复制而非切分，所以“约”会进一步打折扣（见 `LlamaAttention.__init__`，`vllm/model_executor/models/llama.py`）。
 
 反过来，如果模型已经能在一张卡上运行，但服务有大量互不相关的请求，DP 往往比 TP
 更直接：每张卡运行完整副本，各自处理请求，避免每层都发生跨卡 collective。
@@ -178,9 +178,9 @@ $$
 g=\ell+i_{\mathrm{dp}}\times W_{\mathrm{engine}},\qquad W_{\mathrm{engine}}=\mathrm{TP}\times\mathrm{PP}\times\mathrm{PCP}
 $$
 
-**白话：**同一台机器上，第 0 个 DP engine 占前 $W_{\mathrm{engine}}$ 张卡，第 1 个 DP engine 紧接着占下一段 $W_{\mathrm{engine}}$ 张卡，所以要把本机 engine 序号乘以每个 engine 的卡数，再加上 Worker 在 engine 内的编号。
+**白话：** 同一台机器上，第 0 个 DP engine 占前 $W_{\mathrm{engine}}$ 张卡，第 1 个 DP engine 紧接着占下一段 $W_{\mathrm{engine}}$ 张卡，所以要把本机 engine 序号乘以每个 engine 的卡数，再加上 Worker 在 engine 内的编号。
 
-**其中：**$g$ 是本机逻辑 GPU 编号（Worker 绑定 `cuda:g`）；$\ell$ 是 Worker 的 local rank（$0\le\ell<W_{\mathrm{engine}}$）；$i_{\mathrm{dp}}$ 是这个 DP engine 在**本机**上的序号（`data_parallel_rank_local`，缺省时回退为 `data_parallel_index`）；$W_{\mathrm{engine}}$ 是一个 DP engine 的 Worker 数（`ParallelConfig.world_size`，§9.3.1）。以上均为无单位非负整数。
+**其中：** $g$ 是本机逻辑 GPU 编号（Worker 绑定 `cuda:g`）；$\ell$ 是 Worker 的 local rank（$0\le\ell<W_{\mathrm{engine}}$）；$i_{\mathrm{dp}}$ 是这个 DP engine 在**本机**上的序号（`data_parallel_rank_local`，缺省时回退为 `data_parallel_index`）；$W_{\mathrm{engine}}$ 是一个 DP engine 的 Worker 数（`ParallelConfig.world_size`，§9.3.1）。以上均为无单位非负整数。
 
 **怎么算出来：**
 
@@ -194,7 +194,7 @@ $$
 
 只有当 executor 不是 `ray` / `external_launcher`、DP backend 不是 `ray` 且单个 DP engine 不跨节点（`nnodes_within_dp == 1`）时才加偏移；其余情况直接返回 $\ell$，由 Ray 或外部 launcher 负责设备可见性。Worker 初始化、NUMA 绑定和网卡亲和统一复用 `ParallelConfig.get_local_gpu_index` 计算本机 GPU 编号。
 
-**核对：**见 `ParallelConfig.get_local_gpu_index`（`vllm/config/parallel.py`）和 `Worker.init_device`（`vllm/v1/worker/gpu_worker.py`）。
+**核对：** 见 `ParallelConfig.get_local_gpu_index`（`vllm/config/parallel.py`）和 `Worker.init_device`（`vllm/v1/worker/gpu_worker.py`）。
 
 ```mermaid
 flowchart TD
@@ -302,9 +302,9 @@ $$
 W_{\mathrm{all\_dp}}=\mathrm{TP}\times \mathrm{PP}\times \mathrm{PCP}\times \mathrm{DP}
 $$
 
-**白话：**每多一个会新增进程的并行维度，Worker 数就乘上它的路数；DCP 不在乘积里，因为它复用已有的 rank（§9.3.4）。
+**白话：** 每多一个会新增进程的并行维度，Worker 数就乘上它的路数；DCP 不在乘积里，因为它复用已有的 rank（§9.3.4）。
 
-**其中：**TP、PP、PCP、DP 是无单位正整数；$W_{\mathrm{engine}}$ 是一个 DP engine 内的 Worker 数（普通启动路径下即 `ParallelConfig.world_size`）；$W_{\mathrm{all\_dp}}$ 是跨所有 DP engine 的 Worker 总数，不含 API Server、EngineCore 等控制进程。
+**其中：** TP、PP、PCP、DP 是无单位正整数；$W_{\mathrm{engine}}$ 是一个 DP engine 内的 Worker 数（普通启动路径下即 `ParallelConfig.world_size`）；$W_{\mathrm{all\_dp}}$ 是跨所有 DP engine 的 Worker 总数，不含 API Server、EngineCore 等控制进程。
 
 **怎么算出来：**
 
@@ -313,7 +313,7 @@ $$
 
 算例：`TP=2, PP=2, PCP=1, DP=2` 时，$W_{\mathrm{engine}}=2\times2\times1=4$，$W_{\mathrm{all\_dp}}=4\times2=8$。若把 `PCP` 改为 2，两个数翻倍为 8 和 16；若把 `DCP` 改为 2，两个数不变。
 
-**核对：**`ParallelConfig.__post_init__` 先计算 `world_size = PP × TP × PCP`，再在 `external_launcher` 下乘以 DP；属性 `world_size_across_dp` 返回 `world_size * data_parallel_size`（`vllm/config/parallel.py`）。随章教学代码 `ParallelTopology`（`examples/ch09_parallel_topology.py`）给出相同结果。
+**核对：** `ParallelConfig.__post_init__` 先计算 `world_size = PP × TP × PCP`，再在 `external_launcher` 下乘以 DP；属性 `world_size_across_dp` 返回 `world_size * data_parallel_size`（`vllm/config/parallel.py`）。随章教学代码 `ParallelTopology`（`examples/ch09_parallel_topology.py`）给出相同结果。
 
 ```mermaid
 flowchart LR
@@ -408,9 +408,9 @@ flowchart TB
 - **DP group**：固定 PP、PCP、TP，沿 DP 轴取一列。
 - **EP group**：固定 PP，把 DP、PCP、TP 展平为一个专家并行组（仅 MoE 模型创建，dense 模型无 EP group）。
 
-**白话：**每个 Worker 有四个坐标（DP、PP、PCP、TP）；全局 rank 就是按“TP 变化最快”把四维坐标拉成一维编号；固定三个坐标、让第四个坐标走遍全部取值，拿到的就是对应的 group。
+**白话：** 每个 Worker 有四个坐标（DP、PP、PCP、TP）；全局 rank 就是按“TP 变化最快”把四维坐标拉成一维编号；固定三个坐标、让第四个坐标走遍全部取值，拿到的就是对应的 group。
 
-**其中：**$i_{\mathrm{dp}}$、$i_{\mathrm{pp}}$、$i_{\mathrm{pcp}}$、$i_{\mathrm{tp}}$ 是 Worker 在四个轴上的坐标（从 0 起，分别小于 $\mathrm{DP}$、$\mathrm{PP}$、$\mathrm{PCP}$、$\mathrm{TP}$）；$\mathrm{rank}$ 是无 ExternalDP 时的全局 rank：
+**其中：** $i_{\mathrm{dp}}$、$i_{\mathrm{pp}}$、$i_{\mathrm{pcp}}$、$i_{\mathrm{tp}}$ 是 Worker 在四个轴上的坐标（从 0 起，分别小于 $\mathrm{DP}$、$\mathrm{PP}$、$\mathrm{PCP}$、$\mathrm{TP}$）；$\mathrm{rank}$ 是无 ExternalDP 时的全局 rank：
 
 $$
 \mathrm{rank}=\bigl((i_{\mathrm{dp}}\,\mathrm{PP}+i_{\mathrm{pp}})\,\mathrm{PCP}+i_{\mathrm{pcp}}\bigr)\,\mathrm{TP}+i_{\mathrm{tp}}
@@ -423,7 +423,7 @@ $$
 
 算例：`TP=2, PP=2, PCP=1, DP=2`，步长分别为 TP=1、PP=2、DP=4。坐标 $(1,1,0,0)$ 的 global rank 为 $((1\times2+1)\times1+0)\times2+0=6$。它所在 TP group 为 $\{6,7\}$（步长 1），PP group 为 $\{4,6\}$（步长 2），DP group 为 $\{2,6\}$（步长 4），EP group 固定 $i_{\mathrm{pp}}=1$ 得 $\{2,3,6,7\}$。
 
-**核对：**`initialize_model_parallel` 在 `vllm/distributed/parallel_state.py` 中用五维 tensor `all_ranks` 依次切出 TP、DCP、PCP、PP、DP、EP 组，提供 `get_tp_group`、`get_pp_group`、`get_dp_group`、`get_pcp_group`、`get_dcp_group`、`get_ep_group` 访问入口；教学代码 `ParallelTopology.rank` 与 `groups`（`examples/ch09_parallel_topology.py`）与之完全一致。
+**核对：** `initialize_model_parallel` 在 `vllm/distributed/parallel_state.py` 中用五维 tensor `all_ranks` 依次切出 TP、DCP、PCP、PP、DP、EP 组，提供 `get_tp_group`、`get_pp_group`、`get_dp_group`、`get_pcp_group`、`get_dcp_group`、`get_ep_group` 访问入口；教学代码 `ParallelTopology.rank` 与 `groups`（`examples/ch09_parallel_topology.py`）与之完全一致。
 
 ### 9.3.4 DCP 复用现有进程
 
@@ -516,9 +516,9 @@ $$
 Y_i=XA_i+b_i
 $$
 
-**白话：**输出的每一列只依赖权重的同一列。按列切开后，各 rank 各自相乘、加各自那段偏置，算的时候完全不需要通信。
+**白话：** 输出的每一列只依赖权重的同一列。按列切开后，各 rank 各自相乘、加各自那段偏置，算的时候完全不需要通信。
 
-**其中：**`X:[T,D_in]`、`A:[D_in,D_out]`、`b:[D_out]`，$T$ 是本步 token 数，$D_{\mathrm{in}}$、$D_{\mathrm{out}}$ 是输入输出宽度（$D_{\mathrm{out}}$ 能被 $\mathrm{TP}$ 整除），$i=0,\ldots,\mathrm{TP}-1$ 是 TP rank。切分后 `A_i:[D_in,D_out/TP]`、`b_i:[D_out/TP]`、`Y_i:[T,D_out/TP]`。
+**其中：** `X:[T,D_in]`、`A:[D_in,D_out]`、`b:[D_out]`，$T$ 是本步 token 数，$D_{\mathrm{in}}$、$D_{\mathrm{out}}$ 是输入输出宽度（$D_{\mathrm{out}}$ 能被 $\mathrm{TP}$ 整除），$i=0,\ldots,\mathrm{TP}-1$ 是 TP rank。切分后 `A_i:[D_in,D_out/TP]`、`b_i:[D_out/TP]`、`Y_i:[T,D_out/TP]`。
 
 **怎么算出来：**
 
@@ -533,13 +533,13 @@ $$
 Y=\operatorname{concat}(Y_0,Y_1,\ldots,Y_{\mathrm{TP}-1})
 $$
 
-**白话：**all-gather 把各 rank 手里的列块按序号拼接，使每个 rank 都拿到完整的 `[T,D_out]`。
+**白话：** all-gather 把各 rank 手里的列块按序号拼接，使每个 rank 都拿到完整的 `[T,D_out]`。
 
-**其中：**$Y_i$ 形状为 `[T,D_out/TP]`，拼接后 $Y$ 形状为 `[T,D_out]`。
+**其中：** $Y_i$ 形状为 `[T,D_out/TP]`，拼接后 $Y$ 形状为 `[T,D_out]`。
 
-**怎么算出来：**上例中 rank 0 的 `[12,15]` 与 rank 1 的 `[18,21]` 沿列拼接得 `[12,15,18,21]`，列数 $2\times(4/2)=4$。
+**怎么算出来：** 上例中 rank 0 的 `[12,15]` 与 rank 1 的 `[18,21]` 沿列拼接得 `[12,15,18,21]`，列数 $2\times(4/2)=4$。
 
-**核对：**`ColumnParallelLinear`（`vllm/model_executor/layers/linear.py`）默认 `gather_output=False`，仅在 `gather_output=True` 且 `tp_size > 1` 时调用 `tensor_model_parallel_all_gather`（`vllm/distributed/communication_op.py`）；教学代码 `column_parallel_linear` 与 `all_gather_columns`（`examples/ch09_parallel_topology.py`）实现同一规则。
+**核对：** `ColumnParallelLinear`（`vllm/model_executor/layers/linear.py`）默认 `gather_output=False`，仅在 `gather_output=True` 且 `tp_size > 1` 时调用 `tensor_model_parallel_all_gather`（`vllm/distributed/communication_op.py`）；教学代码 `column_parallel_linear` 与 `all_gather_columns`（`examples/ch09_parallel_topology.py`）实现同一规则。
 
 ```mermaid
 flowchart LR
@@ -575,9 +575,9 @@ $$
 Y=\sum_{i=0}^{\mathrm{TP}-1} Y^{\mathrm{part}}_i+b
 $$
 
-**白话：**输入维被切开后，每个 rank 只完成了点积求和的一段，算出来的 `Y^part_i` 形状已经是最终形状，但数值不完整；必须把各 rank 的部分和**相加**，绝不能拼接。
+**白话：** 输入维被切开后，每个 rank 只完成了点积求和的一段，算出来的 `Y^part_i` 形状已经是最终形状，但数值不完整；必须把各 rank 的部分和**相加**，绝不能拼接。
 
-**其中：**`X_i:[T,D_in/TP]`、`A_i:[D_in/TP,D_out]`，因此 `Y^part_i:[T,D_out]` 与 `Y` 同形；$b$ 形状 `[D_out]`，全局只加一次。
+**其中：** `X_i:[T,D_in/TP]`、`A_i:[D_in/TP,D_out]`，因此 `Y^part_i:[T,D_out]` 与 `Y` 同形；$b$ 形状 `[D_out]`，全局只加一次。
 
 **怎么算出来：**
 
@@ -587,7 +587,7 @@ $$
 
 算例（$\mathrm{TP}=2$）：$X=[1,2]$、$A=\begin{bmatrix}3\\4\end{bmatrix}$、$b=[1]$，完整结果 $1\times3+2\times4+1=12$。切分后 rank 0 算 $1\times3=3$ 并加偏置得 $4$，rank 1 算 $2\times4=8$ 不加偏置，all-reduce 求和 $4+8=12$；若每个 rank 都加偏置会错成 $13$，若拼接会错成 `[3,8]`。
 
-**核对：**`RowParallelLinear.forward`（`vllm/model_executor/layers/linear.py`）用 `bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias` 避免重复加偏置，并在 `reduce_results=True` 且 `tp_size > 1` 时做 all-reduce；若 `skip_bias_add=True`，偏置会单独返回给调用方在规约后融合。教学代码见 `row_parallel_linear` 与 `all_reduce_sum`。
+**核对：** `RowParallelLinear.forward`（`vllm/model_executor/layers/linear.py`）用 `bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias` 避免重复加偏置，并在 `reduce_results=True` 且 `tp_size > 1` 时做 all-reduce；若 `skip_bias_add=True`，偏置会单独返回给调用方在规约后融合。教学代码见 `row_parallel_linear` 与 `all_reduce_sum`。
 
 ```mermaid
 flowchart LR
@@ -637,17 +637,17 @@ $$
 \Delta t_{\mathrm{layer}}(\mathrm{TP})\approx \frac{\Delta t_{\mathrm{compute}}(1)}{\mathrm{TP}}+\Delta t_{\mathrm{collective}}(\mathrm{TP})+\Delta t_{\mathrm{imbalance}}
 $$
 
-**白话：**TP 路并行时，一层耗时 = 被摊薄的计算时间 + 摊不薄的通信时间 + 等最慢 rank 的时间。当计算本来就很小时，通信固定开销会盖过加速收益。
+**白话：** TP 路并行时，一层耗时 = 被摊薄的计算时间 + 摊不薄的通信时间 + 等最慢 rank 的时间。当计算本来就很小时，通信固定开销会盖过加速收益。
 
-**其中：**$\Delta t_{\mathrm{layer}}(\mathrm{TP})$ 是 TP 路时单层耗时；$\Delta t_{\mathrm{compute}}(1)$ 是单卡计算耗时；$\Delta t_{\mathrm{collective}}(\mathrm{TP})$ 是本层所有 collective 总耗时；$\Delta t_{\mathrm{imbalance}}\ge 0$ 是负载不均等待；单位均为 ms 或 s。
+**其中：** $\Delta t_{\mathrm{layer}}(\mathrm{TP})$ 是 TP 路时单层耗时；$\Delta t_{\mathrm{compute}}(1)$ 是单卡计算耗时；$\Delta t_{\mathrm{collective}}(\mathrm{TP})$ 是本层所有 collective 总耗时；$\Delta t_{\mathrm{imbalance}}\ge 0$ 是负载不均等待；单位均为 ms 或 s。
 
-**怎么算出来：**理想下计算量按 $1/\mathrm{TP}$ 缩小，而 collective 的启动延迟与各 rank 等待不能被 $\mathrm{TP}$ 摊薄，三项相加得一层耗时。
+**怎么算出来：** 理想下计算量按 $1/\mathrm{TP}$ 缩小，而 collective 的启动延迟与各 rank 等待不能被 $\mathrm{TP}$ 摊薄，三项相加得一层耗时。
 
 算例（教学数字，$\mathrm{TP}=2$，$\Delta t_{\mathrm{collective}}(2)=0.1\ \mathrm{ms}$，$\Delta t_{\mathrm{imbalance}}=0.02\ \mathrm{ms}$）：
 - 大 batch（$\Delta t_{\mathrm{compute}}(1)=1.0\ \mathrm{ms}$）：$\Delta t_{\mathrm{layer}}(2)\approx 1.0/2+0.1+0.02=0.62\ \mathrm{ms}$，快约 1.6 倍；
 - 小 batch decode（$\Delta t_{\mathrm{compute}}(1)=0.1\ \mathrm{ms}$）：$\Delta t_{\mathrm{layer}}(2)\approx 0.1/2+0.1+0.02=0.17\ \mathrm{ms}$，反而比单卡慢。
 
-**核对：**这是估算模型（与 §9.14.1 的 alpha-beta 模型同源），真实占比需用 profiler 实测。PCIe、跨 NUMA 或跨节点互联会进一步放大 $\Delta t_{\mathrm{collective}}$，因此“小 batch 下 TP=2 比单卡慢”完全可能是正常现象。
+**核对：** 这是估算模型（与 §9.14.1 的 alpha-beta 模型同源），真实占比需用 profiler 实测。PCIe、跨 NUMA 或跨节点互联会进一步放大 $\Delta t_{\mathrm{collective}}$，因此“小 batch 下 TP=2 比单卡慢”完全可能是正常现象。
 
 ---
 
@@ -659,9 +659,9 @@ $$
 
 `vllm/distributed/utils.py` 的 `get_pp_indices` 负责默认层划分：先平均分，再把余数从**倒数第二个 stage** 向前逐个各加一层，最后一个 stage 不领余数（因为它还要承担最终 norm、logits 与 sampling）。显式设置 `VLLM_PP_LAYER_PARTITION` 时则走自定义划分。
 
-**白话：**先均分，除不尽的层从倒数第二个 stage 往前补，让最忙的末 stage 少背一层。
+**白话：** 先均分，除不尽的层从倒数第二个 stage 往前补，让最忙的末 stage 少背一层。
 
-**其中：**$L$ 是总层数，$\mathrm{PP}$ 是 stage 数（从 0 编号）；`partitions` 是各 stage 层数列表，stage 区间为左闭右开 $[\mathrm{start},\mathrm{end})$。
+**其中：** $L$ 是总层数，$\mathrm{PP}$ 是 stage 数（从 0 编号）；`partitions` 是各 stage 层数列表，stage 区间为左闭右开 $[\mathrm{start},\mathrm{end})$。
 
 **怎么算出来：**
 
@@ -673,7 +673,7 @@ $$
 
 算例二：$L=12, \mathrm{PP}=5$：基数 2、余数 2，加到 stage 3 和 stage 2，得层数 `[2, 2, 3, 3, 2]`。
 
-**核对：**见 `get_pp_indices`（`vllm/distributed/utils.py`）与测试 `tests/distributed/test_pipeline_partition.py`；教学代码 `pipeline_partitions`（`examples/ch09_parallel_topology.py`）实现同一算法。
+**核对：** 见 `get_pp_indices`（`vllm/distributed/utils.py`）与测试 `tests/distributed/test_pipeline_partition.py`；教学代码 `pipeline_partitions`（`examples/ch09_parallel_topology.py`）实现同一算法。
 
 ### 9.6.2 `PPMissingLayer` 表达“不归本 rank 所有”
 
@@ -740,13 +740,13 @@ sequenceDiagram
 
 **算一算：`NcclTransport` 切片发送省了多少跨 stage 字节。**
 
-**白话：**发送侧各 TP rank 手里的副本张量一模一样，与其每人发整份给下一 stage，不如每人只发 $1/\mathrm{TP}$，下一 stage 收齐后再在节点内 TP 组拼回去。
+**白话：** 发送侧各 TP rank 手里的副本张量一模一样，与其每人发整份给下一 stage，不如每人只发 $1/\mathrm{TP}$，下一 stage 收齐后再在节点内 TP 组拼回去。
 
-**其中：**$M_{\mathrm{payload}}$ 是单个张量的字节数，$\mathrm{TP}$ 是 TP 路数。
+**其中：** $M_{\mathrm{payload}}$ 是单个张量的字节数，$\mathrm{TP}$ 是 TP 路数。
 
-**怎么算出来：**不切片时跨 stage 共传 $\mathrm{TP}\times M_{\mathrm{payload}}$ 字节；切片后每个 rank 只发 $M_{\mathrm{payload}}/\mathrm{TP}$，跨 stage 总字节降到 $M_{\mathrm{payload}}$（原来的 $1/\mathrm{TP}$），代价是接收侧多一次 TP 内 all-gather。算例：`[T,D]` 取 $T=1024, D=4096$、bf16（$b_{\mathrm{elem}}=2$），$M_{\mathrm{payload}}=1024\times4096\times2=8\ \mathrm{MiB}$。$\mathrm{TP}=4$ 时不切片跨 stage 传 $32\ \mathrm{MiB}$，切片后每 rank 传 $2\ \mathrm{MiB}$、合计 $8\ \mathrm{MiB}$。
+**怎么算出来：** 不切片时跨 stage 共传 $\mathrm{TP}\times M_{\mathrm{payload}}$ 字节；切片后每个 rank 只发 $M_{\mathrm{payload}}/\mathrm{TP}$，跨 stage 总字节降到 $M_{\mathrm{payload}}$（原来的 $1/\mathrm{TP}$），代价是接收侧多一次 TP 内 all-gather。算例：`[T,D]` 取 $T=1024, D=4096$、bf16（$b_{\mathrm{elem}}=2$），$M_{\mathrm{payload}}=1024\times4096\times2=8\ \mathrm{MiB}$。$\mathrm{TP}=4$ 时不切片跨 stage 传 $32\ \mathrm{MiB}$，切片后每 rank 传 $2\ \mathrm{MiB}$、合计 $8\ \mathrm{MiB}$。
 
-**核对：**见 `NcclTransport.send`/`recv`（`vllm/distributed/pp_transport/__init__.py`）、`GroupCoordinator.isend_tensor_dict`/`irecv_tensor_dict`/`_should_use_all_gather`（`vllm/distributed/parallel_state.py`）以及 `CopyEngineTransport`（`vllm/distributed/pp_transport/copy_engine.py`）。
+**核对：** 见 `NcclTransport.send`/`recv`（`vllm/distributed/pp_transport/__init__.py`）、`GroupCoordinator.isend_tensor_dict`/`irecv_tensor_dict`/`_should_use_all_gather`（`vllm/distributed/parallel_state.py`）以及 `CopyEngineTransport`（`vllm/distributed/pp_transport/copy_engine.py`）。
 
 [源码] `vllm/distributed/pp_transport/__init__.py` - `PPTransport`、`NcclTransport`、`AsyncIntermediateTensors`、`IntermediateTensorSpec`、`create_pp_transport`
 
@@ -783,18 +783,18 @@ $$
 \mathrm{rank}_{\mathrm{out}}=W_{\mathrm{engine}}-\mathrm{TP}\times\mathrm{PCP}
 $$
 
-**白话：**最后一个 PP stage 占着编号末尾的 $\mathrm{TP}\times\mathrm{PCP}$ 个 Worker，这个 stage 里的第一个 Worker 就是默认回报结果的代表。
+**白话：** 最后一个 PP stage 占着编号末尾的 $\mathrm{TP}\times\mathrm{PCP}$ 个 Worker，这个 stage 里的第一个 Worker 就是默认回报结果的代表。
 
-**其中：**$W_{\mathrm{engine}}=\mathrm{TP}\times\mathrm{PP}\times\mathrm{PCP}$（§9.3.1），$\mathrm{rank}_{\mathrm{out}}$ 是 engine 内序号（不是 DP 全局 rank），均为无单位整数。
+**其中：** $W_{\mathrm{engine}}=\mathrm{TP}\times\mathrm{PP}\times\mathrm{PCP}$（§9.3.1），$\mathrm{rank}_{\mathrm{out}}$ 是 engine 内序号（不是 DP 全局 rank），均为无单位整数。
 
-**怎么算出来：**按 PP、PCP、TP 行主序排号，每个 PP stage 占 $\mathrm{TP}\times\mathrm{PCP}$ 个连续编号，末 stage 起点就是总数减去一个 stage 的宽度。
+**怎么算出来：** 按 PP、PCP、TP 行主序排号，每个 PP stage 占 $\mathrm{TP}\times\mathrm{PCP}$ 个连续编号，末 stage 起点就是总数减去一个 stage 的宽度。
 
 - 算例一（`TP=8, PP=4, PCP=1`）：$W_{\mathrm{engine}}=32$，$\mathrm{rank}_{\mathrm{out}}=32-8=24$（stage 3 的第一个 Worker）。
 - 算例二（`TP=2, PP=2, PCP=2`）：$W_{\mathrm{engine}}=8$，$\mathrm{rank}_{\mathrm{out}}=8-4=4$（stage 1 的 PCP 0、TP 0）。
 
 注意这只是默认结果回传约定，不代表只有它做计算或采样：启用 batch-sharded sampling 时，不同 TP rank 会并行采样各自负责的请求再汇合；启用 KV/encoder connector 聚合器时，Executor 也可能收集多个 rank 的回复。
 
-**核对：**见 `MultiprocExecutor._get_output_rank`（`vllm/v1/executor/multiproc_executor.py`）。
+**核对：** 见 `MultiprocExecutor._get_output_rank`（`vllm/v1/executor/multiproc_executor.py`）。
 
 ### 9.6.7 进阶：TP 分片采样与 PP 采样结果广播
 
@@ -812,13 +812,13 @@ $$
 N_{\mathrm{row},i}=N_{\mathrm{sch},i}-N_{\mathrm{drf},i}+N_{\mathrm{acc},i}
 $$
 
-**白话：**先按调度上限给请求预留 logits 行，再把没被自适应验证接纳的 draft 行扣掉，就是真正参与采样的行数。
+**白话：** 先按调度上限给请求预留 logits 行，再把没被自适应验证接纳的 draft 行扣掉，就是真正参与采样的行数。
 
-**其中：**$i$ 是请求在 batch 内的位置；$N_{\mathrm{sch},i}$ 是调度时预留的 logits 行数（通常为 $N_{\mathrm{drf},i}+1$，注意它**不等于**第 04 章的调度 token 数 $N_{\mathrm{scheduled}}$）；$N_{\mathrm{drf},i}$ 是调度带的 draft 数；$N_{\mathrm{acc},i}$ 是实际接纳的 draft 数（$0\le N_{\mathrm{acc},i}\le N_{\mathrm{drf},i}$）；未开自适应验证时 $N_{\mathrm{acc},i}=N_{\mathrm{drf},i}$，退化为 $N_{\mathrm{row},i}=N_{\mathrm{sch},i}$。
+**其中：** $i$ 是请求在 batch 内的位置；$N_{\mathrm{sch},i}$ 是调度时预留的 logits 行数（通常为 $N_{\mathrm{drf},i}+1$，注意它**不等于**第 04 章的调度 token 数 $N_{\mathrm{scheduled}}$）；$N_{\mathrm{drf},i}$ 是调度带的 draft 数；$N_{\mathrm{acc},i}$ 是实际接纳的 draft 数（$0\le N_{\mathrm{acc},i}\le N_{\mathrm{drf},i}$）；未开自适应验证时 $N_{\mathrm{acc},i}=N_{\mathrm{drf},i}$，退化为 $N_{\mathrm{row},i}=N_{\mathrm{sch},i}$。
 
-**怎么算出来：**被拒的 draft 数是 $N_{\mathrm{drf},i}-N_{\mathrm{acc},i}$，从预留行数减去它即得上式。算例：3 个请求各带 $N_{\mathrm{drf},i}=3$（$N_{\mathrm{sch},i}=4$），实际接纳 $(3,1,0)$，则实际行数 $N_{\mathrm{row}}=(4,2,1)$、合计 7 行；$\mathrm{TP}=2$ 时请求 $0,1,2$ 归属 rank $0,1,0$，rank 0 处理 $4+1=5$ 行，rank 1 处理 2 行。
+**怎么算出来：** 被拒的 draft 数是 $N_{\mathrm{drf},i}-N_{\mathrm{acc},i}$，从预留行数减去它即得上式。算例：3 个请求各带 $N_{\mathrm{drf},i}=3$（$N_{\mathrm{sch},i}=4$），实际接纳 $(3,1,0)$，则实际行数 $N_{\mathrm{row}}=(4,2,1)$、合计 7 行；$\mathrm{TP}=2$ 时请求 $0,1,2$ 归属 rank $0,1,0$，rank 0 处理 $4+1=5$ 行，rank 1 处理 2 行。
 
-**核对：**见 `BatchSharder.shard_sampler_inputs`、`shard_owners`、`shard_rows`（`vllm/v1/worker/gpu/sample/batch_shard.py`）、`AdaptiveVerificationManager`（`vllm/v1/worker/gpu/spec_decode/adaptive_verification.py`）和 `DraftLogitsCache`（`vllm/v1/worker/gpu/spec_decode/draft_logits.py`）。
+**核对：** 见 `BatchSharder.shard_sampler_inputs`、`shard_owners`、`shard_rows`（`vllm/v1/worker/gpu/sample/batch_shard.py`）、`AdaptiveVerificationManager`（`vllm/v1/worker/gpu/spec_decode/adaptive_verification.py`）和 `DraftLogitsCache`（`vllm/v1/worker/gpu/spec_decode/draft_logits.py`）。
 
 **二、PP 末 stage 的 sampled token / draft 广播**
 
@@ -870,13 +870,13 @@ stage 1  idle  [A1]  idle
 stage 2  idle  idle  [A2]
 ```
 
-**白话：**画一张“stage × 时间槽”格子表，忙的格子占比就是利用率，剩下的就是气泡。
+**白话：** 画一张“stage × 时间槽”格子表，忙的格子占比就是利用率，剩下的就是气泡。
 
-**其中：**假设 3 个 stage、每 batch 在每 stage 耗时 1 个时间槽且不计传输开销。
+**其中：** 假设 3 个 stage、每 batch 在每 stage 耗时 1 个时间槽且不计传输开销。
 
-**怎么算出来：**1 个 batch 共占 3 个时间槽（$3\times3=9$ 格），仅 3 格在忙，利用率 $1/3$、气泡占 $2/3$；连续送入 4 个 batch 共需 $4+2=6$ 个时间槽（$3\times6=18$ 格），12 格在忙，利用率升至 $2/3$。
+**怎么算出来：** 1 个 batch 共占 3 个时间槽（$3\times3=9$ 格），仅 3 格在忙，利用率 $1/3$、气泡占 $2/3$；连续送入 4 个 batch 共需 $4+2=6$ 个时间槽（$3\times6=18$ 格），12 格在忙，利用率升至 $2/3$。
 
-**核对：**这是理想计数模型；真实气泡取决于各 stage 耗时均衡度与传输时间，需用 profiler 实测。增加流水线在途 batch（batch queue）能压缩气泡，但会增加在途状态、KV 确认边界与异常恢复复杂度。
+**核对：** 这是理想计数模型；真实气泡取决于各 stage 耗时均衡度与传输时间，需用 profiler 实测。增加流水线在途 batch（batch queue）能压缩气泡，但会增加在途状态、KV 确认边界与异常恢复复杂度。
 
 ---
 
@@ -923,9 +923,9 @@ $$
 \mathrm{score}_i=\mathrm{score}^{\mathrm{base}}_i+6\,n_{\mathrm{wait},i}\max(0,\rho_{\mathrm{kv},i}-0.5)
 $$
 
-**白话：**给每个 engine 打一个“有多忙”的分数，挑最闲的发请求。基础分取“本客户端估算的在途量”与“coordinator 最近汇报的总请求数”中较大者；如果某个 engine 已经在排队而且 KV 占用超过一半，就额外加罚分，让新请求绕开它。
+**白话：** 给每个 engine 打一个“有多忙”的分数，挑最闲的发请求。基础分取“本客户端估算的在途量”与“coordinator 最近汇报的总请求数”中较大者；如果某个 engine 已经在排队而且 KV 占用超过一半，就额外加罚分，让新请求绕开它。
 
-**其中：**$i$ 为 engine 序号；$n_{\mathrm{cli}}$ 为客户端数（`client_count`）；$n_{\mathrm{fly},i}$ 为本客户端发给 engine $i$ 的在途请求数；$n_{\mathrm{wait},i}$、$n_{\mathrm{run},i}$ 为 coordinator 最近快照里的等待和运行请求数；$\rho_{\mathrm{kv},i}\in[0,1]$ 为 KV 使用率；分数单位为请求数。
+**其中：** $i$ 为 engine 序号；$n_{\mathrm{cli}}$ 为客户端数（`client_count`）；$n_{\mathrm{fly},i}$ 为本客户端发给 engine $i$ 的在途请求数；$n_{\mathrm{wait},i}$、$n_{\mathrm{run},i}$ 为 coordinator 最近快照里的等待和运行请求数；$\rho_{\mathrm{kv},i}\in[0,1]$ 为 KV 使用率；分数单位为请求数。
 
 **怎么算出来：**
 
@@ -935,7 +935,7 @@ $$
 
 算例（$n_{\mathrm{cli}}=1$）：engine 0 有 $n_{\mathrm{fly},0}=2, n_{\mathrm{wait},0}=0, n_{\mathrm{run},0}=4, \rho_{\mathrm{kv},0}=0.8$，基础分 $\max(2,4)=4$，无 waiting 不罚，$\mathrm{score}_0=4$。engine 1 有 $n_{\mathrm{fly},1}=1, n_{\mathrm{wait},1}=2, n_{\mathrm{run},1}=1$，基础分 3：若 $\rho_{\mathrm{kv},1}=0.5$ 则罚分 0、总分 $3<4$ 选 engine 1；若 $\rho_{\mathrm{kv},1}=0.9$ 则罚分 $6\times2\times0.4=4.8$、总分 $7.8>4$ 改选 engine 0。
 
-**核对：**见 `DPLBAsyncMPClient.get_core_engine_for_request`（`vllm/v1/engine/core_client.py`）和 `DPCoordinatorProc`（`vllm/v1/engine/coordinator.py`）；教学代码 `choose_dp_engine`（`examples/ch09_parallel_topology.py`）实现同一公式。
+**核对：** 见 `DPLBAsyncMPClient.get_core_engine_for_request`（`vllm/v1/engine/core_client.py`）和 `DPCoordinatorProc`（`vllm/v1/engine/coordinator.py`）；教学代码 `choose_dp_engine`（`examples/ch09_parallel_topology.py`）实现同一公式。
 
 ```mermaid
 flowchart TD
@@ -1010,11 +1010,11 @@ sequenceDiagram
 6. `num_reqs`（本 rank 请求数）；
 7. `allow_skip_drafts`（本 rank 是否可跳过本步 drafting，`0/1`）。
 
-**白话：**各 DP rank 每步的 token 数、query 长度和 CUDA Graph 资格不同，但进入同一组 MoE collective 时必须步调一致：graph mode 取全局最保守的最小值；需要用 CUDA Graph 或 microbatch 时，所有存活 rank 统一补齐到最大 token 数再派发同一个图桶；若全员都无 token，则直接返回空描述符和 `None`。
+**白话：** 各 DP rank 每步的 token 数、query 长度和 CUDA Graph 资格不同，但进入同一组 MoE collective 时必须步调一致：graph mode 取全局最保守的最小值；需要用 CUDA Graph 或 microbatch 时，所有存活 rank 统一补齐到最大 token 数再派发同一个图桶；若全员都无 token，则直接返回空描述符和 `None`。
 
-**其中：**每个 rank 只把自己的 7 个数写进 $7\times\mathrm{DP}$ 零张量的第 `dp_rank` 列，经 `cpu_all_reduce_` 求和后全体拿到完整矩阵。开启容错（`enable_fault_tolerance`）时，若 `ft_tp_barrier_required(parallel_config)` 为真，还会先在 `get_tp_group().cpu_group` 上做一次每步 CPU barrier（让故障同组的存活 TP rank 在 host 侧及早失败，避免设备侧 collective 永久挂起），并在计算共识前剔除 `get_dp_group().dead_dp_ranks` 对应列，同时保留完整宽度的 `num_tokens_across_dp` 给按原 `dp_rank` 索引的下游消费者。
+**其中：** 每个 rank 只把自己的 7 个数写进 $7\times\mathrm{DP}$ 零张量的第 `dp_rank` 列，经 `cpu_all_reduce_` 求和后全体拿到完整矩阵。开启容错（`enable_fault_tolerance`）时，若 `ft_tp_barrier_required(parallel_config)` 为真，还会先在 `get_tp_group().cpu_group` 上做一次每步 CPU barrier（让故障同组的存活 TP rank 在 host 侧及早失败，避免设备侧 collective 永久挂起），并在计算共识前剔除 `get_dp_group().dead_dp_ranks` 对应列，同时保留完整宽度的 `num_tokens_across_dp` 给按原 `dp_rank` 索引的下游消费者。
 
-**怎么算出来：**返回二元组 `(BatchExecutionDescriptor, DPSyncState | None)`：
+**怎么算出来：** 返回二元组 `(BatchExecutionDescriptor, DPSyncState | None)`：
 
 1. 若所有存活 rank 的 `num_tokens` 全为 0，直接返回 `(BatchExecutionDescriptor(NONE, 0, 0), None)`；
 2. 若所有存活 rank 的 `allow_ubatching == 1` 且最小 token 数满足 `check_ubatch_thresholds`，则按所有存活 rank 的 $\max(\text{num\_tokens})$ 拆分 microbatch（若尝试匹配 FULL 微批 CUDA Graph 后发现 `2 * min(num_tokens) < ubatch_desc.num_tokens` 即某 rank 第二微批为空，则回退 eager 微批）；
@@ -1024,7 +1024,7 @@ sequenceDiagram
 
 注意两处边界：第一，`skip_dp_coordination()` 上下文（`vllm/v1/worker/dp_utils.py`）会跳过跨 rank 规约、把本地列复制到全矩阵，只用于特定本地路径；第二，旧接口/轻量接口 `coordinate_batch_across_dp`（`vllm/v1/worker/dp_utils.py`，采用 $4\times\mathrm{DP}$ all-reduce，同步原始/本地补齐 token 数、microbatch 与 graph mode）在当前版本并非 GPU Model Runner 的主路径，而是供独立 CPU runner（`vllm/v1/worker/cpu/standalone_model_runner.py`）以及 `vllm/forward_context.py` 在未预填 `num_tokens_across_dp` 时兜底使用。
 
-**核对：**见 `DPSyncState`、`sync_cudagraph_and_dp_padding`、`dispatch_cg_and_sync_dp`（`vllm/v1/worker/gpu/dp_utils.py`）、`GPUModelRunner.execute_model`（`vllm/v1/worker/gpu/model_runner.py`）以及 `coordinate_batch_across_dp`、`skip_dp_coordination`（`vllm/v1/worker/dp_utils.py`）。
+**核对：** 见 `DPSyncState`、`sync_cudagraph_and_dp_padding`、`dispatch_cg_and_sync_dp`（`vllm/v1/worker/gpu/dp_utils.py`）、`GPUModelRunner.execute_model`（`vllm/v1/worker/gpu/model_runner.py`）以及 `coordinate_batch_across_dp`、`skip_dp_coordination`（`vllm/v1/worker/dp_utils.py`）。
 
 ### 9.7.7 DP 状态同步：`sync_dp_state` 与 `cpu_all_reduce_`
 
@@ -1038,9 +1038,9 @@ $$
 \text{has\_unfinished}=[\Sigma_u>0]\ \lor\ [\Sigma_f\bmod \mathrm{DP}\neq 0],\qquad \text{pause\_consensus}=[\Sigma_f=\mathrm{DP}]
 $$
 
-**白话：**第一项是逻辑或——只要任意一个 rank 还有活，大家就继续跑；第二项是全票共识——所有 rank 都收到暂停请求才算暂停；如果只有一部分 rank 想暂停，也必须继续陪跑，避免 MoE collective 错位。
+**白话：** 第一项是逻辑或——只要任意一个 rank 还有活，大家就继续跑；第二项是全票共识——所有 rank 都收到暂停请求才算暂停；如果只有一部分 rank 想暂停，也必须继续陪跑，避免 MoE collective 错位。
 
-**其中：**$\mathrm{DP}$ 是 DP group 大小；$u_r\in\{0,1\}$ 表示 rank $r$ 是否有未完成请求；$f_r\in\{0,1\}$ 表示 rank $r$ 是否有待处理暂停请求；$\Sigma_u, \Sigma_f$ 是 SUM 后的整数计数；$[\cdot]$ 为真取 1、为假取 0。
+**其中：** $\mathrm{DP}$ 是 DP group 大小；$u_r\in\{0,1\}$ 表示 rank $r$ 是否有未完成请求；$f_r\in\{0,1\}$ 表示 rank $r$ 是否有待处理暂停请求；$\Sigma_u, \Sigma_f$ 是 SUM 后的整数计数；$[\cdot]$ 为真取 1、为假取 0。
 
 **怎么算出来：**
 
@@ -1086,7 +1086,7 @@ flowchart TD
 
 > **读图方法：** 第一遍沿主干（否→是→是）看任意非 2 的幂 DP 规模如何两阶段完成低延迟求和；第二遍看两条早退/回退分支。它只用于控制面小张量 SUM，不替代 NCCL 数据面通信。
 
-**核对：**见 `ParallelConfig.sync_dp_state`（`vllm/config/parallel.py`）、`cpu_all_reduce_`（`vllm/distributed/utils.py`）、`DPEngineCoreProc._has_global_unfinished_reqs`（`vllm/v1/engine/core.py`）以及 `PrefillHold`（`vllm/v1/core/sched/dp_prefill_hold.py`）。
+**核对：** 见 `ParallelConfig.sync_dp_state`（`vllm/config/parallel.py`）、`cpu_all_reduce_`（`vllm/distributed/utils.py`）、`DPEngineCoreProc._has_global_unfinished_reqs`（`vllm/v1/engine/core.py`）以及 `PrefillHold`（`vllm/v1/core/sched/dp_prefill_hold.py`）。
 
 [测试] `tests/v1/core/test_dp_prefill_hold.py` - `test_sync_that_finds_every_rank_idle_releases`
 
@@ -1105,18 +1105,18 @@ $$
 r_{\mathrm{ep}}=i_{\mathrm{dp}}\,\mathrm{PCP}\,\mathrm{TP}+i_{\mathrm{pcp}}\,\mathrm{TP}+i_{\mathrm{tp}}
 $$
 
-**白话：**同一个 PP stage 里所有跑 MoE 层的 GPU 排成一列，每张卡拿到编号 $r_{\mathrm{ep}}$，专家就按这个编号分配。
+**白话：** 同一个 PP stage 里所有跑 MoE 层的 GPU 排成一列，每张卡拿到编号 $r_{\mathrm{ep}}$，专家就按这个编号分配。
 
-**其中：**$\mathrm{EP}$ 是 EP 组大小，$r_{\mathrm{ep}}\in[0,\mathrm{EP})$ 是本卡在 EP 组内的编号；$i_{\mathrm{dp}}, i_{\mathrm{pcp}}, i_{\mathrm{tp}}$ 是本卡在对应轴的坐标。PP 不在乘积里（每个 PP stage 各自有独立 EP 组）；DCP 复用已有 rank，也不在乘积里。
+**其中：** $\mathrm{EP}$ 是 EP 组大小，$r_{\mathrm{ep}}\in[0,\mathrm{EP})$ 是本卡在 EP 组内的编号；$i_{\mathrm{dp}}, i_{\mathrm{pcp}}, i_{\mathrm{tp}}$ 是本卡在对应轴的坐标。PP 不在乘积里（每个 PP stage 各自有独立 EP 组）；DCP 复用已有 rank，也不在乘积里。
 
-**怎么算出来：**与 §9.3.3 一样是行主序展平：TP 步长 1，PCP 步长 $\mathrm{TP}$，DP 步长 $\mathrm{PCP}\times\mathrm{TP}$。
+**怎么算出来：** 与 §9.3.3 一样是行主序展平：TP 步长 1，PCP 步长 $\mathrm{TP}$，DP 步长 $\mathrm{PCP}\times\mathrm{TP}$。
 
 - 算例一（`TP=2, DP=2, PCP=1`）：$\mathrm{EP}=4$，DP 0 占 $r_{\mathrm{ep}}=0,1$，DP 1 占 $r_{\mathrm{ep}}=2,3$。
 - 算例二（`TP=2, DP=2, PCP=2`）：$\mathrm{EP}=8$，坐标 $(1,1,0)$ 的卡 $r_{\mathrm{ep}}=1\times4+1\times2+0=6$。
 
 关闭 EP 时，展平出的 $\mathrm{DP}\times\mathrm{PCP}\times\mathrm{TP}$ 会成为 MoE 的 TP 路数（`ep_size=1`），即所有专家都按 TP 切分。
 
-**核对：**见 `FusedMoEParallelConfig.flatten_tp_across_dp_and_pcp`、`FusedMoEParallelConfig.make`（`vllm/model_executor/layers/fused_moe/config.py`）和 `initialize_model_parallel`（`vllm/distributed/parallel_state.py`）。
+**核对：** 见 `FusedMoEParallelConfig.flatten_tp_across_dp_and_pcp`、`FusedMoEParallelConfig.make`（`vllm/model_executor/layers/fused_moe/config.py`）和 `initialize_model_parallel`（`vllm/distributed/parallel_state.py`）。
 
 ```mermaid
 flowchart TB
@@ -1150,17 +1150,17 @@ $$
 \mathrm{start}_r=r_{\mathrm{ep}}\,n_{\mathrm{base}}+\min\!\big(r_{\mathrm{ep}},\,n_{\mathrm{rem}}\big)
 $$
 
-**白话：**先均分；除不尽的余数从 0 号 rank 往前依次各多拿 1 个（注意**不是**给最后一个 rank）。
+**白话：** 先均分；除不尽的余数从 0 号 rank 往前依次各多拿 1 个（注意**不是**给最后一个 rank）。
 
-**其中：**$n_{\mathrm{exp}}$ 为总专家数，$n_{\mathrm{base}}, n_{\mathrm{rem}}$ 为商和余数，$n_{\mathrm{exp},r}$ 为 rank $r_{\mathrm{ep}}$ 拿到的专家数，$\mathrm{start}_r$ 为 `linear` 模式下该 rank 的起始专家编号。
+**其中：** $n_{\mathrm{exp}}$ 为总专家数，$n_{\mathrm{base}}, n_{\mathrm{rem}}$ 为商和余数，$n_{\mathrm{exp},r}$ 为 rank $r_{\mathrm{ep}}$ 拿到的专家数，$\mathrm{start}_r$ 为 `linear` 模式下该 rank 的起始专家编号。
 
-**怎么算出来：**余数 $n_{\mathrm{rem}}$ 发给编号 $0\ldots n_{\mathrm{rem}}-1$ 的 rank；排在 $r_{\mathrm{ep}}$ 前面的 rank 共有 $r_{\mathrm{ep}}n_{\mathrm{base}}+\min(r_{\mathrm{ep}},n_{\mathrm{rem}})$ 个专家，即 `linear` 起点。
+**怎么算出来：** 余数 $n_{\mathrm{rem}}$ 发给编号 $0\ldots n_{\mathrm{rem}}-1$ 的 rank；排在 $r_{\mathrm{ep}}$ 前面的 rank 共有 $r_{\mathrm{ep}}n_{\mathrm{base}}+\min(r_{\mathrm{ep}},n_{\mathrm{rem}})$ 个专家，即 `linear` 起点。
 
 算例（10 experts、$\mathrm{EP}=4$）：$n_{\mathrm{base}}=2, n_{\mathrm{rem}}=2$，各 rank 分别拿 $3,3,2,2$ 个专家：
 - `linear`：rank 0 拿 `0,1,2`，rank 1 拿 `3,4,5`，rank 2 拿 `6,7`，rank 3 拿 `8,9`；
 - `round_robin`：rank 0 拿 `0,4,8`，rank 1 拿 `1,5,9`，rank 2 拿 `2,6`，rank 3 拿 `3,7`。
 
-**核对：**见 `determine_expert_map`、`ExpertMapManager._calculate_expert_maps`（`vllm/model_executor/layers/fused_moe/expert_map_manager.py`）和 `needs_round_robin_routing_tables`（`vllm/model_executor/layers/fused_moe/config.py`）。注意源码 docstring 中曾把余数误写成“给最后 rank”，以执行代码为准。并非所有 kernel 都支持 `expert_map`（例如若干 CPU INT4/INT8 量化专家实现要求 `ep_size == 1` 或不支持 `expert_map`，见 `vllm/model_executor/layers/fused_moe/experts/cpu_moe.py` 与 `cpu_int4_moe.py`）。
+**核对：** 见 `determine_expert_map`、`ExpertMapManager._calculate_expert_maps`（`vllm/model_executor/layers/fused_moe/expert_map_manager.py`）和 `needs_round_robin_routing_tables`（`vllm/model_executor/layers/fused_moe/config.py`）。注意源码 docstring 中曾把余数误写成“给最后 rank”，以执行代码为准。并非所有 kernel 都支持 `expert_map`（例如若干 CPU INT4/INT8 量化专家实现要求 `ep_size == 1` 或不支持 `expert_map`，见 `vllm/model_executor/layers/fused_moe/experts/cpu_moe.py` 与 `cpu_int4_moe.py`）。
 
 [测试] `tests/distributed/test_expert_placement.py` - `test_expert_placement_various_sizes`、`test_determine_expert_map_comprehensive`
 
@@ -1173,13 +1173,13 @@ y_t=\sum_{k=1}^{\mathtt{top\_k}} w_{t,k}\,E_{e_{t,k}}(x_t),\qquad
 \sum_{i=0}^{\mathrm{EP}-1}N_{\mathrm{rt},i}=N_{\mathrm{tok}}\times\mathtt{top\_k}
 $$
 
-**白话：**每个 token 找 `top_k` 个专家各自算一遍，结果按路由权重加权求和；所有 rank 收到的 `(token, expert)` 任务对之和恒等于 token 数乘 `top_k`。
+**白话：** 每个 token 找 `top_k` 个专家各自算一遍，结果按路由权重加权求和；所有 rank 收到的 `(token, expert)` 任务对之和恒等于 token 数乘 `top_k`。
 
-**其中：**$t$ 为 token 序号，$x_t, y_t$ 为输入输出 hidden state，$e_{t,k}, w_{t,k}$ 为选中的第 $k$ 个专家编号与权重，$E_e$ 为第 $e$ 个专家 MLP，$\mathtt{top\_k}$ 为 MoE 路由选专家数（不同于采样的 $\mathrm{top\_k}$），$N_{\mathrm{tok}}$ 为本层 token 数，$N_{\mathrm{rt},i}$ 为路由到 EP rank $i$ 的 `(token, expert)` 对数。
+**其中：** $t$ 为 token 序号，$x_t, y_t$ 为输入输出 hidden state，$e_{t,k}, w_{t,k}$ 为选中的第 $k$ 个专家编号与权重，$E_e$ 为第 $e$ 个专家 MLP，$\mathtt{top\_k}$ 为 MoE 路由选专家数（不同于采样的 $\mathrm{top\_k}$），$N_{\mathrm{tok}}$ 为本层 token 数，$N_{\mathrm{rt},i}$ 为路由到 EP rank $i$ 的 `(token, expert)` 对数。
 
-**怎么算出来：**每个 token 产生 `top_k` 个任务对，每个专家恰属一个 owner rank，因此各 rank 任务对之和严格守恒。算例：30 个 token、`top_k=2` 共 60 对；$\mathrm{EP}=4$ 时均匀分布为 $(15,15,15,15)$，热点倾斜可能变成 $(30,10,10,10)$，总和仍是 60。
+**怎么算出来：** 每个 token 产生 `top_k` 个任务对，每个专家恰属一个 owner rank，因此各 rank 任务对之和严格守恒。算例：30 个 token、`top_k=2` 共 60 对；$\mathrm{EP}=4$ 时均匀分布为 $(15,15,15,15)$，热点倾斜可能变成 $(30,10,10,10)$，总和仍是 60。
 
-**核对：**`MoERunner`（`vllm/model_executor/layers/fused_moe/runner/moe_runner.py`）按 `_maybe_dispatch` → 专家计算 → `_maybe_combine` 推进；modular kernel 路径（`vllm/model_executor/layers/fused_moe/modular_kernel.py`）进一步把 `FusedMoEPrepareAndFinalizeModular` 拆成 `prepare`/`prepare_async` 与 `finalize`/`finalize_async`，支持异步后端在 combine 通信在途时先算 shared experts，或与 DBO 微批交错重叠（§9.12.1）。
+**核对：** `MoERunner`（`vllm/model_executor/layers/fused_moe/runner/moe_runner.py`）按 `_maybe_dispatch` → 专家计算 → `_maybe_combine` 推进；modular kernel 路径（`vllm/model_executor/layers/fused_moe/modular_kernel.py`）进一步把 `FusedMoEPrepareAndFinalizeModular` 拆成 `prepare`/`prepare_async` 与 `finalize`/`finalize_async`，支持异步后端在 combine 通信在途时先算 shared experts，或与 DBO 微批交错重叠（§9.12.1）。
 
 ```mermaid
 sequenceDiagram
@@ -1205,13 +1205,13 @@ $$
 \Delta t_{\mathrm{EP}}\approx\Delta t_{\mathrm{dispatch}}+\max_i \Delta t_{\mathrm{expert}}(N_{\mathrm{rt},i})+\Delta t_{\mathrm{combine}}
 $$
 
-**白话：**各 rank 并行算专家，但 combine 必须等最慢的那张卡算完，所以整层速度取决于**最忙的 rank**，而不是平均值。
+**白话：** 各 rank 并行算专家，但 combine 必须等最慢的那张卡算完，所以整层速度取决于**最忙的 rank**，而不是平均值。
 
-**其中：**$\Delta t_{\mathrm{dispatch}}, \Delta t_{\mathrm{combine}}$ 为分发与合并通信耗时，$\Delta t_{\mathrm{expert}}(N)$ 为算 $N$ 个任务对的计算耗时，单位为 ms 或 s。
+**其中：** $\Delta t_{\mathrm{dispatch}}, \Delta t_{\mathrm{combine}}$ 为分发与合并通信耗时，$\Delta t_{\mathrm{expert}}(N)$ 为算 $N$ 个任务对的计算耗时，单位为 ms 或 s。
 
-**怎么算出来：**三步串行相加，中间并行计算取 $\max_i$。算例（教学数字，$\Delta t_{\mathrm{dispatch}}=\Delta t_{\mathrm{combine}}=0.1\ \mathrm{ms}$，每对 $0.02\ \mathrm{ms}$）：均匀 $(15,15,15,15)$ 耗时 $0.1+0.3+0.1=0.5\ \mathrm{ms}$；热点 $(30,10,10,10)$ 耗时 $0.1+0.6+0.1=0.8\ \mathrm{ms}$，平均负载相同却慢了 60%。
+**怎么算出来：** 三步串行相加，中间并行计算取 $\max_i$。算例（教学数字，$\Delta t_{\mathrm{dispatch}}=\Delta t_{\mathrm{combine}}=0.1\ \mathrm{ms}$，每对 $0.02\ \mathrm{ms}$）：均匀 $(15,15,15,15)$ 耗时 $0.1+0.3+0.1=0.5\ \mathrm{ms}$；热点 $(30,10,10,10)$ 耗时 $0.1+0.6+0.1=0.8\ \mathrm{ms}$，平均负载相同却慢了 60%。
 
-**核对：**这是估算模型，真实时间线需结合重叠机制用 profiler 观测。vLLM 提供动态专家负载均衡 EPLB（`ParallelConfig.enable_eplb`）应对长期热点，本书不展开其迁移协议细节。
+**核对：** 这是估算模型，真实时间线需结合重叠机制用 profiler 观测。vLLM 提供动态专家负载均衡 EPLB（`ParallelConfig.enable_eplb`）应对长期热点，本书不展开其迁移协议细节。
 
 ```mermaid
 flowchart LR
@@ -1331,11 +1331,11 @@ c=\Big\lceil\frac{N_{q,r}}{2\,\mathrm{PCP}}\Big\rceil,\qquad
 \mathcal C_{i_{\mathrm{pcp}}}=\big\{\,i_{\mathrm{pcp}},\ 2\,\mathrm{PCP}-1-i_{\mathrm{pcp}}\,\big\}
 $$
 
-**白话：**把长 prompt 切成 $2\times\mathrm{PCP}$ 块，头尾配对发给各 rank：0 号拿最轻的第 0 块和最重的最后一块，1 号拿第 1 块和倒数第二块，以此类推，让每个 rank 的总工作量扯平。
+**白话：** 把长 prompt 切成 $2\times\mathrm{PCP}$ 块，头尾配对发给各 rank：0 号拿最轻的第 0 块和最重的最后一块，1 号拿第 1 块和倒数第二块，以此类推，让每个 rank 的总工作量扯平。
 
-**其中：**$N_{q,r}$ 是请求 $r$ 本步的 query token 数，$c$ 是每块 token 数，$\mathrm{PCP}$ 是 PCP 路数，$i_{\mathrm{pcp}}\in\{0,\ldots,\mathrm{PCP}-1\}$ 是本 rank 序号（本小节用 $i_{\mathrm{pcp}}$ 区分请求下标 $r$）。
+**其中：** $N_{q,r}$ 是请求 $r$ 本步的 query token 数，$c$ 是每块 token 数，$\mathrm{PCP}$ 是 PCP 路数，$i_{\mathrm{pcp}}\in\{0,\ldots,\mathrm{PCP}-1\}$ 是本 rank 序号（本小节用 $i_{\mathrm{pcp}}$ 区分请求下标 $r$）。
 
-**怎么算出来：**设 $N_{q,r}=2\,\mathrm{PCP}\cdot c$，用 `(query, key)` 对数 $\mathrm{work}$ 衡量 causal 工作量：
+**怎么算出来：** 设 $N_{q,r}=2\,\mathrm{PCP}\cdot c$，用 `(query, key)` 对数 $\mathrm{work}$ 衡量 causal 工作量：
 1. 第 $j$ 块覆盖位置 $jc\ldots jc+c-1$，工作量为 $\sum_{q=jc}^{jc+c-1}(q+1)=c^2j+\tfrac{c(c+1)}{2}$；
 2. rank $i_{\mathrm{pcp}}$ 拿 $j=i_{\mathrm{pcp}}$ 与 $j=2\,\mathrm{PCP}-1-i_{\mathrm{pcp}}$ 两块相加，$i_{\mathrm{pcp}}$ 刚好抵消：$\mathrm{work}_{i_{\mathrm{pcp}}}=c^2(2\,\mathrm{PCP}-1)+c(c+1)$，所有 rank 严格相等。
 
@@ -1369,11 +1369,11 @@ $$
 (2\,\mathrm{PCP}-1)\,c\ \ge\ N_{q,r},\qquad c=\Big\lceil\frac{N_{q,r}}{2\,\mathrm{PCP}}\Big\rceil
 $$
 
-**白话：**前 $2\,\mathrm{PCP}-1$ 块已经把所有 token 装完了，最后一块是空的，干脆不切、直接复制完整 query 给各 rank。
+**白话：** 前 $2\,\mathrm{PCP}-1$ 块已经把所有 token 装完了，最后一块是空的，干脆不切、直接复制完整 query 给各 rank。
 
-**其中：**符号同上，单位为 token。**怎么算出来：**最后一块起点为 $(2\,\mathrm{PCP}-1)c$，不小于 $N_{q,r}$ 时无 token 可放。算例（$\mathrm{PCP}=4$）：$N_{q,r}=14$ 时 $c=2, 7\times2=14\ge14$（复制）；$N_{q,r}=15,16$ 时 $14<N_{q,r}$（切分）；$N_{q,r}=17$ 时 $c=3, 7\times3=21\ge17$（又变回复制——注意该条件非单调）。
+**其中：** 符号同上，单位为 token。**怎么算出来：** 最后一块起点为 $(2\,\mathrm{PCP}-1)c$，不小于 $N_{q,r}$ 时无 token 可放。算例（$\mathrm{PCP}=4$）：$N_{q,r}=14$ 时 $c=2, 7\times2=14\ge14$（复制）；$N_{q,r}=15,16$ 时 $14<N_{q,r}$（切分）；$N_{q,r}=17$ 时 $c=3, 7\times3=21\ge17$（又变回复制——注意该条件非单调）。
 
-**核对：**见 `PCPManager.replicated_requests`、`PCPManager._iter_rank_chunks`、`PCPManager.partition_batch`、`PCPManager.restore_hidden_states`（`vllm/v1/worker/gpu/pcp_manager.py`）和 `ParallelConfig.pcp_shard_decode_requests`（`vllm/config/parallel.py`）。
+**核对：** 见 `PCPManager.replicated_requests`、`PCPManager._iter_rank_chunks`、`PCPManager.partition_batch`、`PCPManager.restore_hidden_states`（`vllm/v1/worker/gpu/pcp_manager.py`）和 `ParallelConfig.pcp_shard_decode_requests`（`vllm/config/parallel.py`）。
 
 ### 9.9.3 PCP 的核心生命周期、MoE 掩码与适用边界
 
@@ -1389,13 +1389,13 @@ $$
 \mathrm{pad}_{r,t}=\big[\,t\ \ge\ N_r\,\big],\qquad r=0,\dots,\mathrm{PCP}-1,\quad t=0,\dots,\hat T-1
 $$
 
-**白话：**每个 rank 都是真实 token 在前、padding 在后；all-gather 把各段首尾拼起来后，第 $r$ 段里行号不小于该 rank 真实 token 数 $N_r$ 的位置都是 padding。
+**白话：** 每个 rank 都是真实 token 在前、padding 在后；all-gather 把各段首尾拼起来后，第 $r$ 段里行号不小于该 rank 真实 token 数 $N_r$ 的位置都是 padding。
 
-**其中：**$\hat T$ 是单 rank padding 后行数，$N_r$ 是 rank $r$ 真实 token 数，$\mathrm{pad}_{r,t}\in\{0,1\}$ 为掩码。
+**其中：** $\hat T$ 是单 rank padding 后行数，$N_r$ 是 rank $r$ 真实 token 数，$\mathrm{pad}_{r,t}\in\{0,1\}$ 为掩码。
 
-**怎么算出来：**算例（$\mathrm{PCP}=2, \hat T=4, N=(3,2)$）：第 0 段仅 $t=3$ 为 padding，第 1 段 $t=2,3$ 为 padding，展开得 `[0,0,0,1 | 0,0,1,1]`（长度 $2\times4=8$）。
+**怎么算出来：** 算例（$\mathrm{PCP}=2, \hat T=4, N=(3,2)$）：第 0 段仅 $t=3$ 为 padding，第 1 段 $t=2,3$ 为 padding，展开得 `[0,0,0,1 | 0,0,1,1]`（长度 $2\times4=8$）。
 
-**核对：**见 `PCPManager.set_block_tables`、`PCPManager.moe_is_padding`、`PCPBatchMetadata`、`maybe_build_pcp_manager`（`vllm/v1/worker/gpu/pcp_manager.py`）和 `MoERunner._maybe_dispatch`（`vllm/model_executor/layers/fused_moe/runner/moe_runner.py`）。
+**核对：** 见 `PCPManager.set_block_tables`、`PCPManager.moe_is_padding`、`PCPBatchMetadata`、`maybe_build_pcp_manager`（`vllm/v1/worker/gpu/pcp_manager.py`）和 `MoERunner._maybe_dispatch`（`vllm/model_executor/layers/fused_moe/runner/moe_runner.py`）。
 
 ```mermaid
 flowchart LR
@@ -1430,11 +1430,11 @@ $$
 \operatorname{owner}(\mathrm{pos})=\left\lfloor\frac{\mathrm{pos}}{I_{\mathrm{il}}}\right\rfloor\bmod\mathrm{DCP}
 $$
 
-**白话：**每 $I_{\mathrm{il}}$ 个连续 token 为一组，各组按 rank 轮流存放。$I_{\mathrm{il}}=1$ 时逐 token 交替；$I_{\mathrm{il}}=B_{\mathrm{blk}}$ 时整 block 轮转。
+**白话：** 每 $I_{\mathrm{il}}$ 个连续 token 为一组，各组按 rank 轮流存放。$I_{\mathrm{il}}=1$ 时逐 token 交替；$I_{\mathrm{il}}=B_{\mathrm{blk}}$ 时整 block 轮转。
 
-**其中：**$\mathrm{pos}$ 是逻辑 token 位置，$I_{\mathrm{il}}$ 对应 `cp_kv_cache_interleave_size`（要求 $B_{\mathrm{blk}}$ 能被 $I_{\mathrm{il}}$ 整除），单位均为 token；$\operatorname{owner}\in\{0,\ldots,\mathrm{DCP}-1\}$。
+**其中：** $\mathrm{pos}$ 是逻辑 token 位置，$I_{\mathrm{il}}$ 对应 `cp_kv_cache_interleave_size`（要求 $B_{\mathrm{blk}}$ 能被 $I_{\mathrm{il}}$ 整除），单位均为 token；$\operatorname{owner}\in\{0,\ldots,\mathrm{DCP}-1\}$。
 
-**怎么算出来：**位置 $\mathrm{pos}$ 落在第 $\lfloor\mathrm{pos}/I_{\mathrm{il}}\rfloor$ 组，对 $\mathrm{DCP}$ 取余即 owner。它在 owner rank 本地的紧凑位置 $\mathrm{local}(\mathrm{pos})$，以及长度为 $S$ 的序列在 rank $r_{\mathrm{dcp}}$ 上本地存的 token 数 $S_{\mathrm{loc},r_{\mathrm{dcp}}}$ 为：
+**怎么算出来：** 位置 $\mathrm{pos}$ 落在第 $\lfloor\mathrm{pos}/I_{\mathrm{il}}\rfloor$ 组，对 $\mathrm{DCP}$ 取余即 owner。它在 owner rank 本地的紧凑位置 $\mathrm{local}(\mathrm{pos})$，以及长度为 $S$ 的序列在 rank $r_{\mathrm{dcp}}$ 上本地存的 token 数 $S_{\mathrm{loc},r_{\mathrm{dcp}}}$ 为：
 
 $$
 \mathrm{local}(\mathrm{pos})=\Big\lfloor\tfrac{\mathrm{pos}}{B_{\mathrm{blk}}\mathrm{DCP}}\Big\rfloor B_{\mathrm{blk}}
@@ -1449,7 +1449,7 @@ $$
 
 算例（$\mathrm{DCP}=2, I_{\mathrm{il}}=2, B_{\mathrm{blk}}=4$）：逻辑位置 $0\ldots 9$ 的 owner 依次为 `0,0,1,1,0,0,1,1,0,0`；位置 4 在 rank 0 上 $\mathrm{local}(4)=2$，位置 8 落入 rank 0 的第二个物理 block 开头 $\mathrm{local}(8)=4$；长度 $S=7$ 时两卡分别存 $S_{\mathrm{loc},0}=4$、$S_{\mathrm{loc},1}=3$（合计 7）。
 
-**核对：**见 `vllm/v1/worker/gpu/block_table.py` 的 `_compute_slot_mappings_kernel` 与 `vllm/v1/worker/gpu/cp_utils.py` 的 `_dcp_local_seq_lens_kernel`、`cp_local_slot`；教学代码见 `dcp_token_owner`。
+**核对：** 见 `vllm/v1/worker/gpu/block_table.py` 的 `_compute_slot_mappings_kernel` 与 `vllm/v1/worker/gpu/cp_utils.py` 的 `_dcp_local_seq_lens_kernel`、`cp_local_slot`；教学代码见 `dcp_token_owner`。
 
 ```mermaid
 flowchart LR
@@ -1495,9 +1495,9 @@ $$
 \operatorname{LSE}=\log\sum_i e^{\operatorname{LSE}_i},\qquad O=\sum_i e^{\operatorname{LSE}_i-\operatorname{LSE}}\,O_i
 $$
 
-**白话：**每个 rank 交出“自己的局部输出 $O_i$”和“自己那份 key 总分量有多大（$\operatorname{LSE}_i$）”；合并时分量大的 shard 权重更高，各权重非负且之和为 1。
+**白话：** 每个 rank 交出“自己的局部输出 $O_i$”和“自己那份 key 总分量有多大（$\operatorname{LSE}_i$）”；合并时分量大的 shard 权重更高，各权重非负且之和为 1。
 
-**其中：**$i$ 为 DCP shard 序号，$s_j$ 为已缩放的注意力打分，$Z_i$ 为局部 softmax 分母，$v_j$ 为 value 向量，$O_i, O$ 均为长度 $d_v$ 的向量；权重 $w_i=e^{\operatorname{LSE}_i-\operatorname{LSE}}$ 无单位。若 backend 返回以 2 为底的 LSE（如 FlashInfer 传 `is_lse_base_on_e=False`），把 $e^{\cdots}$ 与 $\log$ 换成 $2^{\cdots}$ 与 $\log_2$。
+**其中：** $i$ 为 DCP shard 序号，$s_j$ 为已缩放的注意力打分，$Z_i$ 为局部 softmax 分母，$v_j$ 为 value 向量，$O_i, O$ 均为长度 $d_v$ 的向量；权重 $w_i=e^{\operatorname{LSE}_i-\operatorname{LSE}}$ 无单位。若 backend 返回以 2 为底的 LSE（如 FlashInfer 传 `is_lse_base_on_e=False`），把 $e^{\cdots}$ 与 $\log$ 换成 $2^{\cdots}$ 与 $\log_2$。
 
 **怎么算出来：**
 
@@ -1508,7 +1508,7 @@ $$
 
 算例：$\operatorname{LSE}=(0,\ln 3)$（$Z=(1,3)$）、$O_0=[10,2]$、$O_1=[20,6]$，得 $w=(0.25,0.75)$、$O=[17.5,5.0]$；若 $\operatorname{LSE}=(1000,1001)$，减 $m=1001$ 后算出 $w\approx(0.2689,0.7311)$ 而不溢出；若某 shard 空（$\operatorname{LSE}_0=-\infty$），权重为 $(0,1)$、$O=O_1$。
 
-**核对：**Triton 实现见 `CorrectAttnCPOutKernel` 与 `mask_dcp_empty_shards_`、PyTorch 参考实现见 `_lse_weighted_combine`（`vllm/v1/attention/ops/dcp.py`）；教学代码见 `lse_weighted_combine`（`examples/ch09_parallel_topology.py`）。
+**核对：** Triton 实现见 `CorrectAttnCPOutKernel` 与 `mask_dcp_empty_shards_`、PyTorch 参考实现见 `_lse_weighted_combine`（`vllm/v1/attention/ops/dcp.py`）；教学代码见 `lse_weighted_combine`（`examples/ch09_parallel_topology.py`）。
 
 ```mermaid
 flowchart TB
@@ -1570,9 +1570,9 @@ n_{\mathrm{blk}}^{\max}=\Big\lceil\frac{S_{\max}}{B_{\mathrm{blk}}\,\mathrm{DCP}
 S_{\mathrm{loc},r_{\mathrm{dcp}}}\le\Big\lceil\frac{S}{\mathrm{DCP}}\Big\rceil+I_{\mathrm{il}}-1
 $$
 
-**白话：**一个逻辑 block 跨了 $\mathrm{DCP}$ 张卡，所以每卡需要的 block 数缩小到约 $1/\mathrm{DCP}$；由于每轮按 $I_{\mathrm{il}}$ 个连续 token 分片，排在前面的 rank 最多比平均值多拿 $I_{\mathrm{il}}-1$ 个 token。
+**白话：** 一个逻辑 block 跨了 $\mathrm{DCP}$ 张卡，所以每卡需要的 block 数缩小到约 $1/\mathrm{DCP}$；由于每轮按 $I_{\mathrm{il}}$ 个连续 token 分片，排在前面的 rank 最多比平均值多拿 $I_{\mathrm{il}}-1$ 个 token。
 
-**其中：**$S_{\max}$ 为 `max_model_len`，$B_{\mathrm{blk}}$ 为本地 `block_size`，$n_{\mathrm{blk}}^{\max}$ 为单请求最大 block 数，$S_{\mathrm{loc},r_{\mathrm{dcp}}}$ 为 rank $r_{\mathrm{dcp}}$ 本地存的 token 数。
+**其中：** $S_{\max}$ 为 `max_model_len`，$B_{\mathrm{blk}}$ 为本地 `block_size`，$n_{\mathrm{blk}}^{\max}$ 为单请求最大 block 数，$S_{\mathrm{loc},r_{\mathrm{dcp}}}$ 为 rank $r_{\mathrm{dcp}}$ 本地存的 token 数。
 
 **怎么算出来：**
 
@@ -1697,13 +1697,13 @@ $$
 M_{\mathrm{avail}}=\min_{g}\,M_{\mathrm{avail},g}
 $$
 
-**白话：**每张卡各自测出还能给 KV Cache 分多少字节，全局取最小值，所有 rank 统一按最紧的那张卡分配。
+**白话：** 每张卡各自测出还能给 KV Cache 分多少字节，全局取最小值，所有 rank 统一按最紧的那张卡分配。
 
-**其中：**$M_{\mathrm{avail},g}$ 为 rank $g$ 本地测得的可用 KV 字节数，$M_{\mathrm{avail}}$ 为对齐后全局值（单位 byte）。
+**其中：** $M_{\mathrm{avail},g}$ 为 rank $g$ 本地测得的可用 KV 字节数，$M_{\mathrm{avail}}$ 为对齐后全局值（单位 byte）。
 
-**怎么算出来：**各 rank 先调用父类 `determine_available_memory`，再在 `get_world_group().cpu_group` 上做 `ReduceOp.MIN` all-reduce。算例：四卡测得 $(30.2, 29.8, 30.5, 29.9)\ \mathrm{GiB}$，对齐后全组按 $29.8\ \mathrm{GiB}$ 分配。
+**怎么算出来：** 各 rank 先调用父类 `determine_available_memory`，再在 `get_world_group().cpu_group` 上做 `ReduceOp.MIN` all-reduce。算例：四卡测得 $(30.2, 29.8, 30.5, 29.9)\ \mathrm{GiB}$，对齐后全组按 $29.8\ \mathrm{GiB}$ 分配。
 
-**核对：**见 `ExecutorWithExternalLauncher.determine_available_memory`（`vllm/v1/executor/uniproc_executor.py`）。
+**核对：** 见 `ExecutorWithExternalLauncher.determine_available_memory`（`vllm/v1/executor/uniproc_executor.py`）。
 
 ---
 
@@ -1744,13 +1744,13 @@ W_{\mathrm{local}}=\frac{W_{\mathrm{engine}}}{n_{\mathrm{node}}},\qquad
 r_{\mathrm{eng}}=i_{\mathrm{node}}\,W_{\mathrm{local}}+\ell,\quad \ell=0,\dots,W_{\mathrm{local}}-1
 $$
 
-**白话：**一个 engine 跨几台机器，每台分一样多的 Worker；第 $i_{\mathrm{node}}$ 台机器上的第 $\ell$ 个 Worker，编号就是前面所有机器的 Worker 总数加 $\ell$。
+**白话：** 一个 engine 跨几台机器，每台分一样多的 Worker；第 $i_{\mathrm{node}}$ 台机器上的第 $\ell$ 个 Worker，编号就是前面所有机器的 Worker 总数加 $\ell$。
 
-**其中：**$n_{\mathrm{node}}$ 是 `nnodes_within_dp`，$i_{\mathrm{node}}$ 是 `node_rank_within_dp`，$W_{\mathrm{local}}$ 是 `local_world_size`，$r_{\mathrm{eng}}$ 是 engine 内全局 rank。
+**其中：** $n_{\mathrm{node}}$ 是 `nnodes_within_dp`，$i_{\mathrm{node}}$ 是 `node_rank_within_dp`，$W_{\mathrm{local}}$ 是 `local_world_size`，$r_{\mathrm{eng}}$ 是 engine 内全局 rank。
 
-**怎么算出来：**算例：`TP=8, PP=2, PCP=1`（$W_{\mathrm{engine}}=16$）跨 2 台 8 卡机，$W_{\mathrm{local}}=8$，节点 1 第 3 个 Worker 的 $r_{\mathrm{eng}}=1\times8+3=11$。若节点 1 误把 `nnodes` 写成 1，会算出起始编号 0 与节点 0 冲突导致永久等待。
+**怎么算出来：** 算例：`TP=8, PP=2, PCP=1`（$W_{\mathrm{engine}}=16$）跨 2 台 8 卡机，$W_{\mathrm{local}}=8$，节点 1 第 3 个 Worker 的 $r_{\mathrm{eng}}=1\times8+3=11$。若节点 1 误把 `nnodes` 写成 1，会算出起始编号 0 与节点 0 冲突导致永久等待。
 
-**核对：**见 `ParallelConfig.nnodes_within_dp`、`ParallelConfig.local_world_size`（`vllm/config/parallel.py`）和 `MultiprocExecutor`（`vllm/v1/executor/multiproc_executor.py`）。
+**核对：** 见 `ParallelConfig.nnodes_within_dp`、`ParallelConfig.local_world_size`（`vllm/config/parallel.py`）和 `MultiprocExecutor`（`vllm/v1/executor/multiproc_executor.py`）。
 
 ### 9.11.3 hostname 可达不等于 collective 可达
 
@@ -1793,13 +1793,13 @@ $$
 \Delta t_{\mathrm{layer}}^{\mathrm{ov}}\ \ge\ \max\big(\Delta t_{\mathrm{compute}},\ \Delta t_{\mathrm{comm}}\big)
 $$
 
-**白话：**串行是计算加通信；并行重叠再理想也不可能比最长的那一段更短，所以最多省掉较短的一段（$\le\min(\Delta t_{\mathrm{compute}},\Delta t_{\mathrm{comm}})$）。
+**白话：** 串行是计算加通信；并行重叠再理想也不可能比最长的那一段更短，所以最多省掉较短的一段（$\le\min(\Delta t_{\mathrm{compute}},\Delta t_{\mathrm{comm}})$）。
 
-**其中：**$\Delta t_{\mathrm{compute}}, \Delta t_{\mathrm{comm}}$ 是一层的计算与通信耗时，$\Delta t_{\mathrm{layer}}^{\mathrm{serial}}, \Delta t_{\mathrm{layer}}^{\mathrm{ov}}$ 为串行与重叠耗时（单位 ms 或 s）。
+**其中：** $\Delta t_{\mathrm{compute}}, \Delta t_{\mathrm{comm}}$ 是一层的计算与通信耗时，$\Delta t_{\mathrm{layer}}^{\mathrm{serial}}, \Delta t_{\mathrm{layer}}^{\mathrm{ov}}$ 为串行与重叠耗时（单位 ms 或 s）。
 
-**怎么算出来：**算例：计算 $0.8\ \mathrm{ms}$、通信 $0.6\ \mathrm{ms}$，串行 $1.4\ \mathrm{ms}$，理想重叠 $\ge0.8\ \mathrm{ms}$，最多省 $0.6\ \mathrm{ms}$（约 43%）；若通信仅 $0.1\ \mathrm{ms}$，最多省 $0.1\ \mathrm{ms}$。
+**怎么算出来：** 算例：计算 $0.8\ \mathrm{ms}$、通信 $0.6\ \mathrm{ms}$，串行 $1.4\ \mathrm{ms}$，理想重叠 $\ge0.8\ \mathrm{ms}$，最多省 $0.6\ \mathrm{ms}$（约 43%）；若通信仅 $0.1\ \mathrm{ms}$，最多省 $0.1\ \mathrm{ms}$。
 
-**核对：**这是理论上限；实际重叠效果受同步开销与硬件资源竞争制约，需用 profiler 时间线核实。
+**核对：** 这是理论上限；实际重叠效果受同步开销与硬件资源竞争制约，需用 profiler 时间线核实。
 
 **DBO（Dual Batch Overlap）：** 把一个 batch 拆成两个 microbatch（`enable_dbo=True` 时 `num_ubatches=2`），在 `UBatchContext`（`vllm/v1/worker/ubatching.py`）下交替执行：一个做通信时另一个做计算。只有 token 数超过阈值（`dbo_decode_token_threshold` 默认 32、`dbo_prefill_token_threshold` 默认 512，且不小于 `num_ubatches`）才拆分，避免小 batch 拆分后多付一次固定通信延迟 $\alpha$。
 
@@ -1943,15 +1943,15 @@ $$
 \Delta t_{\mathrm{comm}}\approx n_{\mathrm{phase}}\alpha+\frac{M_{\mathrm{payload}}}{\beta}
 $$
 
-**白话：**通信耗时 = 启动握手的固定延迟（几轮付几次） + 数据量除以有效带宽。数据很小时几乎全是延迟，数据很大时才看带宽。
+**白话：** 通信耗时 = 启动握手的固定延迟（几轮付几次） + 数据量除以有效带宽。数据很小时几乎全是延迟，数据很大时才看带宽。
 
-**其中：**$\Delta t_{\mathrm{comm}}$ 为耗时（s），$n_{\mathrm{phase}}$ 为通信阶段数，$\alpha$ 为单阶段固定延迟（s），$M_{\mathrm{payload}}$ 为传输字节数（byte），$\beta$ 为有效带宽（byte/s，若给 bit/s 需除以 8）。
+**其中：** $\Delta t_{\mathrm{comm}}$ 为耗时（s），$n_{\mathrm{phase}}$ 为通信阶段数，$\alpha$ 为单阶段固定延迟（s），$M_{\mathrm{payload}}$ 为传输字节数（byte），$\beta$ 为有效带宽（byte/s，若给 bit/s 需除以 8）。
 
-**怎么算出来：**算例（教学数字，$n_{\mathrm{phase}}=1, \alpha=10\ \mathrm{\mu s}, \beta=400\ \mathrm{GB/s}=4\times10^{11}\ \mathrm{B/s}$）：
+**怎么算出来：** 算例（教学数字，$n_{\mathrm{phase}}=1, \alpha=10\ \mathrm{\mu s}, \beta=400\ \mathrm{GB/s}=4\times10^{11}\ \mathrm{B/s}$）：
 - decode 1 token（$D=8192$, bf16）：$M_{\mathrm{payload}}=16\ \mathrm{KiB}$，传输仅 $0.041\ \mathrm{\mu s}$，总耗时 $\approx 10.04\ \mathrm{\mu s}$（99.6% 是 $\alpha$）；
 - prefill 8192 tokens：$M_{\mathrm{payload}}=128\ \mathrm{MiB}$，传输 $335.5\ \mathrm{\mu s}$，总耗时 $\approx 345.5\ \mathrm{\mu s}$（$\alpha$ 仅占 3%）。
 
-**核对：**这是教学估算模型，教学代码 `collective_time_us`（`examples/ch09_parallel_topology.py`）实现同一公式——注意其参数 `bandwidth_gbps` 单位是 **Gb/s（千兆比特每秒，gigabits/s）** 而非 GB/s，把上例 $\beta=400\ \mathrm{GB/s}$ 传入函数时必须换算为 `3200`（$400\ \mathrm{GB/s}=3200\ \mathrm{Gb/s}$），否则结果会差 8 倍。它能帮你判断该“减少通信次数”还是“压缩传输字节”，但不能替代真实 NCCL profile。
+**核对：** 这是教学估算模型，教学代码 `collective_time_us`（`examples/ch09_parallel_topology.py`）实现同一公式——注意其参数 `bandwidth_gbps` 单位是 **Gb/s（千兆比特每秒，gigabits/s）** 而非 GB/s，把上例 $\beta=400\ \mathrm{GB/s}$ 传入函数时必须换算为 `3200`（$400\ \mathrm{GB/s}=3200\ \mathrm{Gb/s}$），否则结果会差 8 倍。它能帮你判断该“减少通信次数”还是“压缩传输字节”，但不能替代真实 NCCL profile。
 
 ### 9.14.2 扩展效率
 
@@ -1962,13 +1962,13 @@ $$
 \mathrm{efficiency}=\frac{\mathrm{thr}(n_{\mathrm{GPU}})}{n_{\mathrm{GPU}}\,\mathrm{thr}(1)}=\frac{\mathrm{speedup}}{n_{\mathrm{GPU}}}
 $$
 
-**白话：**speedup 表示快了几倍，efficiency 表示每多投入一张卡平均拿回了多少比例的回报（理想为 1）。
+**白话：** speedup 表示快了几倍，efficiency 表示每多投入一张卡平均拿回了多少比例的回报（理想为 1）。
 
-**其中：**$\mathrm{thr}$ 单位为 token/s（同负载、同口径比较），$\mathrm{speedup}$ 与 $\mathrm{efficiency}$ 无单位。
+**其中：** $\mathrm{thr}$ 单位为 token/s（同负载、同口径比较），$\mathrm{speedup}$ 与 $\mathrm{efficiency}$ 无单位。
 
-**怎么算出来：**算例：$\mathrm{thr}(1)=1000\ \mathrm{token/s}$、$\mathrm{thr}(4)=3200\ \mathrm{token/s}$ 得 $\mathrm{speedup}=3.2, \mathrm{efficiency}=0.8$；若分卡后显存余量增大支持更大 batch（如 $\mathrm{thr}(4)=4400$），efficiency 甚至可超 1（1.1）。
+**怎么算出来：** 算例：$\mathrm{thr}(1)=1000\ \mathrm{token/s}$、$\mathrm{thr}(4)=3200\ \mathrm{token/s}$ 得 $\mathrm{speedup}=3.2, \mathrm{efficiency}=0.8$；若分卡后显存余量增大支持更大 batch（如 $\mathrm{thr}(4)=4400$），efficiency 甚至可超 1（1.1）。
 
-**核对：**度量定义，第 10 章展开实测方法。效率低未必是通信锅，也常来自每卡 GEMM 太小、PP stage 不均、EP 热点倾斜、DP 长短请求扎堆或 CPU 准备成为瓶颈。
+**核对：** 度量定义，第 10 章展开实测方法。效率低未必是通信锅，也常来自每卡 GEMM 太小、PP stage 不均、EP 热点倾斜、DP 长短请求扎堆或 CPU 准备成为瓶颈。
 
 ### 9.14.3 并行方式的成本轮廓
 

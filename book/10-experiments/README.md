@@ -167,14 +167,14 @@ $$
 \mathrm{E2EL}=t_{\mathrm{last}}-t_{\mathrm{send}}
 $$
 
-**白话：**在一个请求的时间线上标出四类点：到达、发出、第一次收到输出、最后一次收到输出；每个指标都是其中两个点相减。
+**白话：** 在一个请求的时间线上标出四类点：到达、发出、第一次收到输出、最后一次收到输出；每个指标都是其中两个点相减。
 
-**其中：**$t_{\mathrm{arrival}}$ 是请求到达 load generator（创建任务）的时刻；$t_{\mathrm{send}}$ 是请求函数里 `session.post(...)` 之前读的时钟（`start_time`）；
+**其中：** $t_{\mathrm{arrival}}$ 是请求到达 load generator（创建任务）的时刻；$t_{\mathrm{send}}$ 是请求函数里 `session.post(...)` 之前读的时钟（`start_time`）；
 $t_j$ 是第 $j$ 个被计入的流式事件的时刻，$t_1=t_{\mathrm{first}}$，$t_{N_{\mathrm{out}}}=t_{\mathrm{last}}$（教学模型里一个事件一个 token，所以事件数等于 $N_{\mathrm{out}}$）。
 $\Delta t_{\mathrm{client\ queue}}$ 是请求在客户端 semaphore 前等的时间，$\mathrm{TTFT}$ 是首 token 时延，$\mathrm{ITL}_j$ 是第 $j-1$ 与第 $j$ 个事件的间隔（第 1 个事件前面没有“上一个事件”，所以从 $j=2$ 起），
 $\mathrm{E2EL}$ 是端到端时延；单位都是秒。
 
-**怎么算出来：**这四个式子是定义式，每个差值对应源码里一条读时钟语句。以 completion 适配器（`vllm/benchmarks/lib/endpoint_request_func.py` 的 `async_request_openai_completions`）为例：`st = time.perf_counter()` 记下 $t_{\mathrm{send}}$；
+**怎么算出来：** 这四个式子是定义式，每个差值对应源码里一条读时钟语句。以 completion 适配器（`vllm/benchmarks/lib/endpoint_request_func.py` 的 `async_request_openai_completions`）为例：`st = time.perf_counter()` 记下 $t_{\mathrm{send}}$；
 首个被计入的事件执行 `output.ttft = timestamp - st`；之后每个事件把 `timestamp - most_recent_timestamp` 追加进 `output.itl`；
 结束时 `output.latency = most_recent_timestamp - st`。客户端排队则在 `vllm/benchmarks/serve.py` 的 `benchmark`（内部 `limited_request_func`）中记录：`output.client_queue_time = output.start_time - request_arrival_time`，其中 `request_arrival_time` 在创建请求任务前读取。
 chat 适配器（`async_request_openai_chat_completions`）的四处计时语句结构相同。
@@ -189,7 +189,7 @@ chat 适配器（`async_request_openai_chat_completions`）的四处计时语句
 单位检查：每个量都是两个时间戳相减，所以都是秒。$\mathrm{E2EL}$ 从 $t_{\mathrm{send}}$ 起算，不含那 0.2 秒客户端排队；需要含排队时，`vllm/benchmarks/serve.py` 的 `benchmark` 另报 `e2el_including_client_queue`
 （$=\mathrm{E2EL}+\Delta t_{\mathrm{client\ queue}}$，仅在设置了 max concurrency 且 request rate 有限时），本例是 $0.5+0.2=0.7$ 秒。
 
-**核对：**随书 `examples/ch10_benchmark_reasoning.py` 的 `RequestTrace(arrival_time=0.0, send_time=0.2, token_times=(0.50, 0.53, 0.60, 0.65, 0.70), prompt_tokens=1)`
+**核对：** 随书 `examples/ch10_benchmark_reasoning.py` 的 `RequestTrace(arrival_time=0.0, send_time=0.2, token_times=(0.50, 0.53, 0.60, 0.65, 0.70), prompt_tokens=1)`
 给出的 `client_queue_time`、`ttft`、`itls`、`e2el` 与上面一致（浮点误差在 $10^{-12}$ 秒以内）。在当前版本（`04493a58`）的 vLLM `completions` / `chat` / `responses` 流式适配器中，末尾仅含 `usage` 或终结事件的消息**不会**推进末时间戳，因此默认不设置 `last_response_time` 时即与 vLLM 口径一致（$t_{\mathrm{last}}$ 取最后一个输出 token 事件的时刻）；`last_response_time` 仅作为可选覆盖项，用于兼容会把末尾非 token 帧也计入 E2EL 的旧版或非 vLLM 端点。
 
 若输出 token 数 $N_{\mathrm{out}}>1$：
@@ -198,9 +198,9 @@ $$
 \mathrm{TPOT}=\frac{\mathrm{E2EL}-\mathrm{TTFT}}{N_{\mathrm{out}}-1},\qquad N_{\mathrm{out}}>1
 $$
 
-**白话：**TPOT 是“首个 token 之后，平均每多生成一个 token 要多久”：先从总耗时里扣掉首 token 的那一段，再平摊到剩下的 token 上。
+**白话：** TPOT 是“首个 token 之后，平均每多生成一个 token 要多久”：先从总耗时里扣掉首 token 的那一段，再平摊到剩下的 token 上。
 
-**其中：**$N_{\mathrm{out}}$ 是这个请求实际输出的 token 数（token）；$\mathrm{E2EL}-\mathrm{TTFT}$ 是首事件之后的时间（秒）；$\mathrm{TPOT}$ 的单位是秒/token。
+**其中：** $N_{\mathrm{out}}$ 是这个请求实际输出的 token 数（token）；$\mathrm{E2EL}-\mathrm{TTFT}$ 是首事件之后的时间（秒）；$\mathrm{TPOT}$ 的单位是秒/token。
 $N_{\mathrm{out}}=1$ 时首 token 之后没有 token，分母为 0，所以要求 $N_{\mathrm{out}}>1$。
 
 **怎么算出来：**
@@ -212,7 +212,7 @@ $N_{\mathrm{out}}=1$ 时首 token 之后没有 token，分母为 0，所以要�
 
 代入上面的算例：$\mathrm{TPOT}=\frac{0.5-0.3}{5-1}=0.05$ 秒/token，恰好等于 4 个 ITL 样本的平均 $\frac{0.03+0.07+0.05+0.05}{4}=0.05$。单位检查：秒 $\div$ token $=$ 秒/token。
 
-**核对：**`vllm/benchmarks/serve.py` 的 `calculate_metrics` 只有在 `output_len > 1` 时才计算 `tpot = (latency - ttft) / (output_len - 1)`，与上式一致。
+**核对：** `vllm/benchmarks/serve.py` 的 `calculate_metrics` 只有在 `output_len > 1` 时才计算 `tpot = (latency - ttft) / (output_len - 1)`，与上式一致。
 但源码里的 `output_len` 优先取 usage 的 `completion_tokens`，缺失时才用 tokenizer 重数，所以分母是 token 数，不是事件数：
 一个事件带多个 token 时，TPOT 仍按 token 数平摊，而 ITL 样本数是事件数减 1，“TPOT 等于 ITL 平均”只在上面“一事件一 token”的教学模型里成立。
 另外，usage 里没有 token 数且没有 tokenizer 时（`tokenizer is None`），`output_len` 被记为 1，不满足 `output_len > 1`，这个请求不产生 TPOT 样本（goodput 判定里按 0 处理）。
@@ -340,13 +340,13 @@ $$
 \mathrm{thr}_{\mathrm{tot}}=\frac{N_{\mathrm{in}}^{\Sigma}+N_{\mathrm{out}}^{\Sigma}}{\Delta t_{\mathrm{bench}}}
 $$
 
-**白话：**同一段时间里数三样东西：完成了多少请求、产出了多少输出 token、一共处理了多少输入加输出 token，各自除以这段时间，就是请求吞吐、输出吞吐和总 token 吞吐。
+**白话：** 同一段时间里数三样东西：完成了多少请求、产出了多少输出 token、一共处理了多少输入加输出 token，各自除以这段时间，就是请求吞吐、输出吞吐和总 token 吞吐。
 
-**其中：**$\mathrm{thr}_{\mathrm{req}}$ 是请求吞吐（request throughput，request/s），$\mathrm{thr}_{\mathrm{out}}$ 是输出吞吐（output throughput，token/s），
+**其中：** $\mathrm{thr}_{\mathrm{req}}$ 是请求吞吐（request throughput，request/s），$\mathrm{thr}_{\mathrm{out}}$ 是输出吞吐（output throughput，token/s），
 $\mathrm{thr}_{\mathrm{tot}}$ 是总 token 吞吐（total token throughput，token/s）；$\Delta t_{\mathrm{bench}}$ 是整个 benchmark 的时长（秒）；
 $n_{\mathrm{req}}$ 是成功请求数（request）；$N_{\mathrm{in}}^{\Sigma}$、$N_{\mathrm{out}}^{\Sigma}$ 是这些成功请求的输入、输出 token 总数（token）。
 
-**怎么算出来：**三个式子的分母是同一个 $\Delta t_{\mathrm{bench}}$，只有分子不同：请求数、输出 token 总数、输入加输出 token 总数。
+**怎么算出来：** 三个式子的分母是同一个 $\Delta t_{\mathrm{bench}}$，只有分子不同：请求数、输出 token 总数、输入加输出 token 总数。
 取教学数字：$\Delta t_{\mathrm{bench}}=20$ 秒，成功请求 $n_{\mathrm{req}}=100$ 个，每个请求输入 512 token、输出 128 token，
 所以 $N_{\mathrm{in}}^{\Sigma}=100\times512=51200$ token，$N_{\mathrm{out}}^{\Sigma}=100\times128=12800$ token。则
 
@@ -357,7 +357,7 @@ $n_{\mathrm{req}}$ 是成功请求数（request）；$N_{\mathrm{in}}^{\Sigma}$�
 单位检查：个数除以秒得到“每秒个数”，分子是请求就是 request/s，是 token 就是 token/s。同一次运行里 $\mathrm{thr}_{\mathrm{tot}}$ 是 $\mathrm{thr}_{\mathrm{out}}$ 的 5 倍，
 这正是下一段说的：输入很长时 total tokens/s 会远高于 output tokens/s。
 
-**核对：**`vllm/benchmarks/serve.py` 的 `calculate_metrics` 按 `request_throughput = completed / dur_s`、`output_throughput = sum(actual_output_lens) / dur_s`、
+**核对：** `vllm/benchmarks/serve.py` 的 `calculate_metrics` 按 `request_throughput = completed / dur_s`、`output_throughput = sum(actual_output_lens) / dur_s`、
 `total_token_throughput = (total_input + sum(actual_output_lens)) / dur_s` 计算；`dur_s` 来自 `benchmark` 结算的 `benchmark_duration`；
 `total_input` 与输出 token 数只累计成功请求（失败请求记 0 个输出 token）。
 
@@ -374,19 +374,19 @@ $$
 G=\frac{n_{\mathrm{SLO}}}{\Delta t_{\mathrm{bench}}}
 $$
 
-**白话：**goodput 的算法和请求吞吐一样，只是分子不再数“所有成功请求”，而是只数“同时满足全部 SLO 的成功请求”。
+**白话：** goodput 的算法和请求吞吐一样，只是分子不再数“所有成功请求”，而是只数“同时满足全部 SLO 的成功请求”。
 
-**其中：**$\mathrm{SLO}_{\mathrm{ttft}}$、$\mathrm{SLO}_{\mathrm{tpot}}$、$\mathrm{SLO}_{\mathrm{e2el}}$ 是三个阈值（这里按秒写；命令行 `--goodput` 用毫秒）；
+**其中：** $\mathrm{SLO}_{\mathrm{ttft}}$、$\mathrm{SLO}_{\mathrm{tpot}}$、$\mathrm{SLO}_{\mathrm{e2el}}$ 是三个阈值（这里按秒写；命令行 `--goodput` 用毫秒）；
 $n_{\mathrm{SLO}}$ 是达标的成功请求数（request）；$\Delta t_{\mathrm{bench}}$ 同 10.3.1；$G$ 的单位是 request/s。
 
-**怎么算出来：**先对每个成功请求逐条检查已配置的阈值，全部满足才算达标（AND），再数一数达标的请求，除以 $\Delta t_{\mathrm{bench}}$。
+**怎么算出来：** 先对每个成功请求逐条检查已配置的阈值，全部满足才算达标（AND），再数一数达标的请求，除以 $\Delta t_{\mathrm{bench}}$。
 取教学数字：$\Delta t_{\mathrm{bench}}=20$ 秒，成功请求 $n_{\mathrm{req}}=100$ 个；其中 12 个请求 TTFT 超标，8 个请求 TPOT 超标，这两组里有 5 个请求是同一批（两项都超标），没有请求 E2EL 超标。
 不达标的请求数是 $12+8-5=15$（两组相加会把“两项都超标”的 5 个数两次，要减掉一次），所以 $n_{\mathrm{SLO}}=100-15=85$，
 $G=85\div20=4.25\ \mathrm{request/s}$。同一次运行的请求吞吐是 $100\div20=5\ \mathrm{request/s}$，所以 $G$ 是它的 $85\%$；
 因为 $n_{\mathrm{SLO}}\le n_{\mathrm{req}}$，$G$ 永远不会高于请求吞吐。只输出 1 个 token 的请求没有 TPOT 样本，判定时按 TPOT 为 0 处理（见 10.2.2）。
 单位检查：$n_{\mathrm{SLO}}$ 是请求个数，除以秒得 request/s，与 $\mathrm{thr}_{\mathrm{req}}$ 同单位，所以 $G$ 可以直接和它比较（$4.25$ 对 $5$）；三个阈值与各自的指标同单位，才能比较大小。
 
-**核对：**`vllm/benchmarks/serve.py` 的 `calculate_metrics` 对每个已配置的阈值把对应样本列表（`ttfts`、`all_tpots`、`e2els`）和阈值放进 `valid_metrics`、`slo_values`，
+**核对：** `vllm/benchmarks/serve.py` 的 `calculate_metrics` 对每个已配置的阈值把对应样本列表（`ttfts`、`all_tpots`、`e2els`）和阈值放进 `valid_metrics`、`slo_values`，
 毫秒阈值除以 `MILLISECONDS_TO_SECONDS_CONVERSION`（值为 1000）；`is_good_req = all([s >= r for s, r in zip(slo_values, req_metric)])`
 即“实测值不超过阈值”，对应上式的 $\le$；最后 `request_goodput = good_completed / dur_s`。
 
@@ -603,10 +603,10 @@ $$
 \Delta t\sim\operatorname{Gamma}\!\left(\text{shape}=b,\;\text{scale}=\frac{1}{\lambda b}\right)
 $$
 
-**白话：**请求之间的间隔是随机的。Gamma 分布有两个旋钮：先把平均间隔固定成 $1/\lambda$（保证平均每秒来 $\lambda$ 个请求），
+**白话：** 请求之间的间隔是随机的。Gamma 分布有两个旋钮：先把平均间隔固定成 $1/\lambda$（保证平均每秒来 $\lambda$ 个请求），
 再用 $b$ 决定间隔忽长忽短的程度，$b$ 越小，间隔越不均匀，请求越“成团”。
 
-**其中：**$b$ 是本节的局部字母（无单位的正数），不是字节数 $b_{\mathrm{elem}}$，也不是第 09 章的偏置 $b_i$；
+**其中：** $b$ 是本节的局部字母（无单位的正数），不是字节数 $b_{\mathrm{elem}}$，也不是第 09 章的偏置 $b_i$；
 $\text{shape}$、$\text{scale}$ 是 Gamma 分布的形状参数与尺度参数，对应源码 `np.random.gamma(shape=burstiness, scale=...)`。
 
 - $b<1$ 更 bursty；
@@ -614,7 +614,7 @@ $\text{shape}$、$\text{scale}$ 是 Gamma 分布的形状参数与尺度参数�
 - $b$ 趋近无穷时，间隔趋近常数 $1/\lambda$；
 - `request_rate=inf` 时所有 delay 为 0，近似一次性压入全部请求。
 
-**怎么算出来：**Gamma 分布的均值是 $\text{shape}\times\text{scale}$，方差是 $\text{shape}\times\text{scale}^2$。代入 $\text{shape}=b$、$\text{scale}=\frac{1}{\lambda b}$：
+**怎么算出来：** Gamma 分布的均值是 $\text{shape}\times\text{scale}$，方差是 $\text{shape}\times\text{scale}^2$。代入 $\text{shape}=b$、$\text{scale}=\frac{1}{\lambda b}$：
 
 1. 均值 $=b\times\frac{1}{\lambda b}=\frac{1}{\lambda}$，$b$ 约掉了，所以不管 $b$ 取多少，平均间隔都是 $1/\lambda$，平均到达率都是 $\lambda$；
 2. 方差 $=b\times\left(\frac{1}{\lambda b}\right)^2=\frac{1}{\lambda^2 b}$，标准差是 $\frac{1}{\lambda\sqrt b}$，标准差除以均值得 $\frac{1}{\sqrt b}$：$b$ 越小，相对波动越大；
@@ -636,7 +636,7 @@ $\text{shape}$、$\text{scale}$ 是 Gamma 分布的形状参数与尺度参数�
 严格地说，这使最终间隔不再是相互独立的指数样本；“Poisson”描述原始采样方式，
 不是归一化后有限序列的精确概率性质。
 
-**核对：**`vllm/benchmarks/serve.py` 的 `get_request` 先检查 `assert burstiness > 0`，随后在 `request_rate` 为无穷时将 delay 设为 0，`burstiness` 为无穷时取 `1.0 / current_request_rate`，其余情况取 `theta = 1.0 / (current_request_rate * burstiness)`（即上面的 scale）并调用 `np.random.gamma(shape=burstiness, scale=theta)`；将间隔累加成累计 delay 后，固定速率模式下按 `target_total_delay_s = total_requests / request_rate` 整体缩放。
+**核对：** `vllm/benchmarks/serve.py` 的 `get_request` 先检查 `assert burstiness > 0`，随后在 `request_rate` 为无穷时将 delay 设为 0，`burstiness` 为无穷时取 `1.0 / current_request_rate`，其余情况取 `theta = 1.0 / (current_request_rate * burstiness)`（即上面的 scale）并调用 `np.random.gamma(shape=burstiness, scale=theta)`；将间隔累加成累计 delay 后，固定速率模式下按 `target_total_delay_s = total_requests / request_rate` 整体缩放。
 
 [源码] `vllm/benchmarks/serve.py` - `get_request`、`calculate_metrics`
 
@@ -825,15 +825,15 @@ flowchart LR
 
 若 treatment 收益 2%，但 baseline 自身 CV 是 5%，目前证据不足以宣称稳定优化。
 
-**白话：**CV 用“波动占均值的几分之几”来衡量噪声；收益比噪声还小，就分不清是优化还是运气。
+**白话：** CV 用“波动占均值的几分之几”来衡量噪声；收益比噪声还小，就分不清是优化还是运气。
 
-**其中：**CV 是变异系数，等于样本标准差除以均值，无单位，常写成百分数；样本标准差是各次结果与均值之差的平方和除以（次数减 1）后开方。
+**其中：** CV 是变异系数，等于样本标准差除以均值，无单位，常写成百分数；样本标准差是各次结果与均值之差的平方和除以（次数减 1）后开方。
 
-**怎么算出来：**取教学数字：同一配置重复 5 次，吞吐是 98、102、100、95、105 token/s。均值是 $(98+102+100+95+105)\div5=100$；各次与均值之差是 $-2$、$+2$、$0$、$-5$、$+5$，
+**怎么算出来：** 取教学数字：同一配置重复 5 次，吞吐是 98、102、100、95、105 token/s。均值是 $(98+102+100+95+105)\div5=100$；各次与均值之差是 $-2$、$+2$、$0$、$-5$、$+5$，
 平方和是 $4+4+0+25+25=58$；除以 $5-1=4$ 得方差 $14.5$，开方得标准差约 $3.81$ token/s；$\mathrm{CV}\approx3.81\div100=3.8\%$。
 这组数据里，一次重复就可以相差 4% 左右，所以 2% 的差异落在自然波动之内。
 
-**核对：**`examples/ch10_benchmark_reasoning.py` 的 `ExperimentRun.throughput_cv` 用 `statistics.stdev`（除以次数减 1）除以均值，与上面的算法一致。
+**核对：** `examples/ch10_benchmark_reasoning.py` 的 `ExperimentRun.throughput_cv` 用 `statistics.stdev`（除以次数减 1）除以均值，与上面的算法一致。
 
 ---
 
@@ -862,10 +862,10 @@ $$
 \Delta t_{\mathrm{inference}}=t_{\mathrm{token},\mathrm{last}}-t_{\mathrm{scheduled},\mathrm{first}}
 $$
 
-**白话：**服务端在每个请求身上盖四个时间戳：入队、第一次被调度、第一个 token、最后一个 token；
+**白话：** 服务端在每个请求身上盖四个时间戳：入队、第一次被调度、第一个 token、最后一个 token；
 相邻两个戳相减，得到排队、prefill、decode 三段，再加上“从第一次被调度到最后一个 token”的 inference 总段。
 
-**其中：**$t_{\mathrm{queued},\mathrm{first}}$ 是第一次 QUEUED 事件的时刻（源码 `queued_ts`），$t_{\mathrm{scheduled},\mathrm{first}}$ 是第一次 SCHEDULED 事件的时刻（`scheduled_ts`），
+**其中：** $t_{\mathrm{queued},\mathrm{first}}$ 是第一次 QUEUED 事件的时刻（源码 `queued_ts`），$t_{\mathrm{scheduled},\mathrm{first}}$ 是第一次 SCHEDULED 事件的时刻（`scheduled_ts`），
 $t_{\mathrm{token},\mathrm{first}}$、$t_{\mathrm{token},\mathrm{last}}$ 是第一个、最后一个 NEW_TOKEN 的时刻（`first_token_ts`、`last_token_ts`），它们都来自 EngineCore 的单调时钟（秒）。
 $\Delta t_{\mathrm{queue}}$ 只表示**单个请求**的排队等待；$\Delta t_{\mathrm{prefill}}$ 是从第一次被调度到首 token；$\Delta t_{\mathrm{decode}}$ 是首 token 到末 token；$\Delta t_{\mathrm{inference}}$ 是第一次被调度到末 token。
 这里的 $\Delta t_{\mathrm{prefill}}$、$\Delta t_{\mathrm{decode}}$ 是服务端口径，与客户端的 $\mathrm{TTFT}$（10.2.1，含网络与前端）不是同一段。
@@ -883,7 +883,7 @@ flowchart TB
 
 > **读图方法：** 先看实线主链：入队、第一次被调度、首 token、末 token 四个时间戳，相邻两个之间的边就是排队、prefill、decode 三段；再看右侧虚线：inference 不是第四段，而是 prefill 与 decode 两段连起来的总长，它不含排队。最上面的 `arrival_time` 来自 frontend 的 wall-clock，和下面框内的 monotonic 时间戳不在同一个时钟上，所以虚线旁写着不能相减。
 
-**怎么算出来：**每一段都是两个相邻时间戳之差，源码在请求结束时由 `IterationStats.update_from_finished_request`（`vllm/v1/metrics/stats.py`）依次计算：
+**怎么算出来：** 每一段都是两个相邻时间戳之差，源码在请求结束时由 `IterationStats.update_from_finished_request`（`vllm/v1/metrics/stats.py`）依次计算：
 `queued_time = scheduled_ts - queued_ts`、`prefill_time = first_token_ts - scheduled_ts`、`decode_time = last_token_ts - first_token_ts`、
 `inference_time = last_token_ts - scheduled_ts`。因为 $t_{\mathrm{token},\mathrm{last}}-t_{\mathrm{scheduled},\mathrm{first}}=(t_{\mathrm{token},\mathrm{first}}-t_{\mathrm{scheduled},\mathrm{first}})+(t_{\mathrm{token},\mathrm{last}}-t_{\mathrm{token},\mathrm{first}})$
 （中间的 $t_{\mathrm{token},\mathrm{first}}$ 抵消），所以 $\Delta t_{\mathrm{inference}}=\Delta t_{\mathrm{prefill}}+\Delta t_{\mathrm{decode}}$。
@@ -901,7 +901,7 @@ $t_{\mathrm{token},\mathrm{first}}=10.30$，$t_{\mathrm{token},\mathrm{last}}=11
 
 单位检查：四个量都是同一个单调时钟上两个读数之差，读数以秒计，所以都是秒；$0.18+0.80=0.98$ 单位一致；再除以 token 数才变成秒/token。
 
-**核对：**在 `vllm/v1/metrics/stats.py` 中，`IterationStats.update_from_events` 收到 `QUEUED` 事件时写入 `queued_ts`，收到 `SCHEDULED` 事件时仅在 `scheduled_ts == 0.0` 时写入（`ignore preemptions`，即取首次调度）；`IterationStats.update_from_output` 在 prefill 阶段把 `first_token_ts` 设为该次输出的 EngineCore 时间戳，并在每次输出更新 `last_token_ts`。普通请求只在 `Scheduler.add_request`（`vllm/v1/core/sched/scheduler.py`）记一次 `QUEUED`，被抢占时只记 `PREEMPTED` 不再记 `QUEUED`，所以 $t_{\mathrm{queued},\mathrm{first}}$ 就是这唯一一次；流式输入会话更新时会再次记录 `QUEUED`，那条路径上 `queued_ts` 取最近一次，不在本节讨论范围内。
+**核对：** 在 `vllm/v1/metrics/stats.py` 中，`IterationStats.update_from_events` 收到 `QUEUED` 事件时写入 `queued_ts`，收到 `SCHEDULED` 事件时仅在 `scheduled_ts == 0.0` 时写入（`ignore preemptions`，即取首次调度）；`IterationStats.update_from_output` 在 prefill 阶段把 `first_token_ts` 设为该次输出的 EngineCore 时间戳，并在每次输出更新 `last_token_ts`。普通请求只在 `Scheduler.add_request`（`vllm/v1/core/sched/scheduler.py`）记一次 `QUEUED`，被抢占时只记 `PREEMPTED` 不再记 `QUEUED`，所以 $t_{\mathrm{queued},\mathrm{first}}$ 就是这唯一一次；流式输入会话更新时会再次记录 `QUEUED`，那条路径上 `queued_ts` 取最近一次，不在本节讨论范围内。
 
 这些差值的起止点需来自同一时钟；不要用 wall-clock 的 arrival time 去减 monotonic
 的 scheduled 时间。按同一请求计算完整区间后再汇总，不能用 E2EL p99 减去各阶段
@@ -990,15 +990,15 @@ sequenceDiagram
 
 > **读图方法：** 先只看三条竖线上的事件顺序：客户端发出请求、frontend 渲染并交给 EngineCore、EngineCore 内部依次盖入队、被调度、首 token 三个戳，最后首个输出沿原路回到客户端。再看右下三个注释：服务端两段（排队、首次调度到首 token）只占中间一部分，客户端 TTFT 则横跨全部三条线，两者的差就是图中没有被服务端戳覆盖的部分。
 
-**白话：**同一个请求，客户端从“发出”量到“收到首个输出”，服务端只量了自己内部的两段，两者相减能看出“服务端之外”或“服务端排队之外”花了多少。
+**白话：** 同一个请求，客户端从“发出”量到“收到首个输出”，服务端只量了自己内部的两段，两者相减能看出“服务端之外”或“服务端排队之外”花了多少。
 
-**其中：**$\Delta t_{\mathrm{queue}}$、$\Delta t_{\mathrm{prefill}}$ 同 10.11.1（秒；字段里是毫秒，客户端适配器除以 1000 后存为 `server_queue_time`、`server_ttft`）；$\mathrm{TTFT}$ 是客户端 TTFT（10.2.1，秒）。
+**其中：** $\Delta t_{\mathrm{queue}}$、$\Delta t_{\mathrm{prefill}}$ 同 10.11.1（秒；字段里是毫秒，客户端适配器除以 1000 后存为 `server_queue_time`、`server_ttft`）；$\mathrm{TTFT}$ 是客户端 TTFT（10.2.1，秒）。
 
-**怎么算出来：**客户端 TTFT 覆盖整条路径，而 $\Delta t_{\mathrm{prefill}}$ 只是其中一段，所以 $\mathrm{TTFT}-\Delta t_{\mathrm{prefill}}$ 里仍包含 $\Delta t_{\mathrm{queue}}$。
+**怎么算出来：** 客户端 TTFT 覆盖整条路径，而 $\Delta t_{\mathrm{prefill}}$ 只是其中一段，所以 $\mathrm{TTFT}-\Delta t_{\mathrm{prefill}}$ 里仍包含 $\Delta t_{\mathrm{queue}}$。
 取教学数字：客户端 $\mathrm{TTFT}=0.50$ 秒，服务端 `queue_time_ms`=120、`time_to_first_token_ms`=180，即 $\Delta t_{\mathrm{queue}}=120\div1000=0.12$ 秒、$\Delta t_{\mathrm{prefill}}=180\div1000=0.18$ 秒。
 相减得 $0.50-0.18=0.32$ 秒；其中 $0.12$ 秒是服务端排队，剩下 $0.32-0.12=0.20$ 秒才是渲染、传输和客户端处理的合计，所以不能把 $0.32$ 秒当作网络延迟。单位检查：字段是毫秒，先除以 1000 换成秒（$120\div1000=0.12$），再与以秒计的 $\mathrm{TTFT}$ 相减；毫秒和秒不能直接相减。
 
-**核对：**`vllm/entrypoints/generate/base/serving.py` 的 `build_per_request_timing_metrics` 按 `(first_token_ts - scheduled_ts) * 1000` 计算 `time_to_first_token_ms`、按 `(scheduled_ts - queued_ts) * 1000` 计算 `queue_time_ms`；客户端适配器 `_update_server_metrics`（`vllm/benchmarks/lib/endpoint_request_func.py`）取出这两个字段并除以 1000。
+**核对：** `vllm/entrypoints/generate/base/serving.py` 的 `build_per_request_timing_metrics` 按 `(first_token_ts - scheduled_ts) * 1000` 计算 `time_to_first_token_ms`、按 `(scheduled_ts - queued_ts) * 1000` 计算 `queue_time_ms`；客户端适配器 `_update_server_metrics`（`vllm/benchmarks/lib/endpoint_request_func.py`）取出这两个字段并除以 1000。
 
 结果 JSON 中的 `server_queue_times` 与 `server_ttfts` 两个逐请求列表，只有在至少一个请求带回了这些值时才由 `_get_server_metrics_results`（`vllm/benchmarks/serve.py`）写入，缺失的请求位置为 `null`。它们与 `ttfts`、`itls` 一样体量大，没有 `--save-detailed` 时会被删掉，并且不会进入 PyTorch benchmark 格式的输出。注意它与结果里已有的 `queue_times`（客户端 max-concurrency semaphore 等待）是两回事。
 
@@ -1132,13 +1132,13 @@ $$
 
 不能把系统在途数与纯排队等待时间混用。
 
-**白话：**平均排着多少个请求，等于每秒来多少个请求，乘以每个请求平均待多久；就像浴缸里的水量等于进水速度乘以每滴水停留的时间。
+**白话：** 平均排着多少个请求，等于每秒来多少个请求，乘以每个请求平均待多久；就像浴缸里的水量等于进水速度乘以每滴水停留的时间。
 
-**其中：**$n_{\mathrm{sys}}$ 是系统中平均请求数，$\lambda$ 是有效到达率（request/s），$\overline{\Delta t}_{\mathrm{sys}}$ 是请求在系统中的平均停留时间（秒，包含等待与服务）；
+**其中：** $n_{\mathrm{sys}}$ 是系统中平均请求数，$\lambda$ 是有效到达率（request/s），$\overline{\Delta t}_{\mathrm{sys}}$ 是请求在系统中的平均停留时间（秒，包含等待与服务）；
 $n_{\mathrm{queue}}$ 是队列中的平均请求数，$\overline{\Delta t}_{\mathrm{wait}}$ 是请求在队列里的平均等待时间（秒）。
 横线表示“平均”，与 10.11.1 单个请求的 $\Delta t_{\mathrm{queue}}$ 是两个量。
 
-**怎么算出来：**取一段足够长的观察时间。这段时间里到达了“到达率 $\times$ 观察时长”个请求，每个请求在系统里待了各自的停留时间；把所有请求的停留时间加起来，
+**怎么算出来：** 取一段足够长的观察时间。这段时间里到达了“到达率 $\times$ 观察时长”个请求，每个请求在系统里待了各自的停留时间；把所有请求的停留时间加起来，
 得到“请求 $\cdot$ 秒”的总量，等于请求数乘以平均停留时间，即 $\lambda\times$ 观察时长 $\times\overline{\Delta t}_{\mathrm{sys}}$。
 这个总量除以观察时长，就是任意时刻系统里的平均请求数，观察时长约掉，得到 $n_{\mathrm{sys}}=\lambda\,\overline{\Delta t}_{\mathrm{sys}}$；把“系统”换成“队列”，同样的推理给出第二式。
 
@@ -1146,15 +1146,15 @@ $n_{\mathrm{queue}}$ 是队列中的平均请求数，$\overline{\Delta t}_{\mat
 再设其中平均有 6 个请求在队列里（教学数字），则 $\overline{\Delta t}_{\mathrm{wait}}=6\div10=0.6$ 秒，剩下的 $2-0.6=1.4$ 秒是平均服务时间。
 单位检查：request $=$ (request/s) $\times$ s。
 
-**核对：**这是排队论的定理，不对应 vLLM 的某一行源码，所以没有源码引用。服务端口径上可以做粗略自检：`vllm:num_requests_running` 加 `vllm:num_requests_waiting`（10.11.2）的时间平均对应 $n_{\mathrm{sys}}$，
+**核对：** 这是排队论的定理，不对应 vLLM 的某一行源码，所以没有源码引用。服务端口径上可以做粗略自检：`vllm:num_requests_running` 加 `vllm:num_requests_waiting`（10.11.2）的时间平均对应 $n_{\mathrm{sys}}$，
 `waiting` 的时间平均对应 $n_{\mathrm{queue}}$；这两个 gauge 只覆盖引擎内的请求，不含客户端 semaphore 排队，边界必须与 $\lambda$、$\overline{\Delta t}$ 的口径一致。
 
 这条关系本身不提供 p99，也不能单独推出延迟按 $\frac{1}{1-\rho}$ 发散。后者需要特定
 队列模型及到达/服务过程假设；vLLM 的动态批处理、变长请求和并行执行不自动符合。
 
-**白话：**$\frac{1}{1-\rho}$ 来自最简单的单服务台队列（M/M/1）：平均停留时间是“纯服务时间”的 $\frac{1}{1-\rho}$ 倍，越接近满载放大越厉害；它是一个模型结论，不是 vLLM 的实测规律。
+**白话：** $\frac{1}{1-\rho}$ 来自最简单的单服务台队列（M/M/1）：平均停留时间是“纯服务时间”的 $\frac{1}{1-\rho}$ 倍，越接近满载放大越厉害；它是一个模型结论，不是 vLLM 的实测规律。
 
-**其中：**这里的 $\rho=\lambda/\mu$ 是利用率（0 到 1），$\mu$ 是单个服务台每秒能服务的请求数（request/s，本节局部字母），$P_k$ 是稳态时系统里恰有 $k$ 个请求的概率。
+**其中：** 这里的 $\rho=\lambda/\mu$ 是利用率（0 到 1），$\mu$ 是单个服务台每秒能服务的请求数（request/s，本节局部字母），$P_k$ 是稳态时系统里恰有 $k$ 个请求的概率。
 所谓“特定队列模型”指 M/M/1：到达是 Poisson、服务时间是指数分布、只有一个服务台，且 $\lambda<\mu$。
 
 **怎么算出来：**
@@ -1167,7 +1167,7 @@ $n_{\mathrm{queue}}$ 是队列中的平均请求数，$\overline{\Delta t}_{\mat
 代入数字：$\frac{1}{1-\rho}$ 在 $\rho=0.5$ 时是 2，$\rho=0.9$ 时是 10，$\rho=0.99$ 时是 100：只有在这个模型里，利用率从 90% 升到 99%，平均停留时间才放大 10 倍。
 单位检查：$\rho=\lambda\div\mu$ 是 request/s 除以 request/s，无单位；$\frac{1}{\mu}$ 是秒/request，即一个请求的纯服务时间，乘上无单位的 $\frac{1}{1-\rho}$ 仍是秒；$n_{\mathrm{sys}}=\frac{\rho}{1-\rho}$ 是请求个数，除以 $\lambda$ 得到秒。
 
-**核对：**这是教学模型，不对应 vLLM 源码；也没有说明 vLLM 在某个利用率下实际会慢几倍，需要按 10.13.2 的做法在真实 workload 上测曲线。
+**核对：** 这是教学模型，不对应 vLLM 源码；也没有说明 vLLM 在某个利用率下实际会慢几倍，需要按 10.13.2 的做法在真实 workload 上测曲线。
 
 [MIT 对 Little’s Law 的说明](https://web.mit.edu/urban_or_book/www/book/chapter4/4.4.html)
 强调了平均人数、有效到达率和停留时间的对应关系。
@@ -1489,11 +1489,11 @@ $$
 \mathrm{speedup}_{\mathrm{total}}\leq\frac{1}{(1-f)+f/s}
 $$
 
-**白话：**只有一部分耗时被加速，其余部分原样不动，所以整体能快多少，取决于被加速的部分占多大。
+**白话：** 只有一部分耗时被加速，其余部分原样不动，所以整体能快多少，取决于被加速的部分占多大。
 
-**其中：**$\mathrm{speedup}_{\mathrm{total}}$ 是端到端加速比（原耗时除以新耗时，无单位）；$f$、$s$ 是本节的局部字母（占比与加速倍数，$s>1$ 表示变快）。
+**其中：** $\mathrm{speedup}_{\mathrm{total}}$ 是端到端加速比（原耗时除以新耗时，无单位）；$f$、$s$ 是本节的局部字母（占比与加速倍数，$s>1$ 表示变快）。
 
-**怎么算出来：**把原来的总耗时记作 1：
+**怎么算出来：** 把原来的总耗时记作 1：
 
 1. 没被加速的部分占 $1-f$，耗时不变；
 2. 被加速的部分原来占 $f$，快 $s$ 倍后只剩 $f/s$；
@@ -1503,7 +1503,7 @@ $$
 代入 $f=0.05$、$s=2$：新总耗时 $0.95+0.05/2=0.975$，加速比 $1\div0.975\approx1.0256$，即速度提升约 2.6%（耗时减少 $1-0.975=2.5\%$）。
 即使 $s\to\infty$，新总耗时也不会低于 $1-f=0.95$，加速比不超过 $1\div0.95\approx1.053$，约 5.3%。
 
-**核对：**这是通用定律，不对应 vLLM 源码；上面的数字可以手算验证。
+**核对：** 这是通用定律，不对应 vLLM 源码；上面的数字可以手算验证。
 
 一个占 5% 的 kernel 即使快 2 倍，端到端理论收益也只有约 2.6%。如果报告端到端提升 20%，
 说明还改变了别的机制或测量条件，应继续调查。
@@ -1556,14 +1556,14 @@ $$
 \Delta_{\%}=\left(\frac{x_{\mathrm{treatment}}}{x_{\mathrm{baseline}}}-1\right)\times100\%
 $$
 
-**白话：**用 treatment 的值除以 baseline 的值，看比 1 多了还是少了，再换成百分数。
+**白话：** 用 treatment 的值除以 baseline 的值，看比 1 多了还是少了，再换成百分数。
 
-**其中：**$x_{\mathrm{treatment}}$、$x_{\mathrm{baseline}}$ 是同一指标在 treatment 和 baseline 下的测量值（单位相同，常取多次重复的均值）；$\Delta_{\%}$ 是相对变化，无单位，用百分数表示，$\Delta_{\%}$ 是本节的局部字母。
+**其中：** $x_{\mathrm{treatment}}$、$x_{\mathrm{baseline}}$ 是同一指标在 treatment 和 baseline 下的测量值（单位相同，常取多次重复的均值）；$\Delta_{\%}$ 是相对变化，无单位，用百分数表示，$\Delta_{\%}$ 是本节的局部字母。
 
-**怎么算出来：**比值 $x_{\mathrm{treatment}}/x_{\mathrm{baseline}}$ 等于 1 表示没变；减去 1 得到“相对 baseline 多了几分之几”，乘 $100\%$ 变成百分数。
+**怎么算出来：** 比值 $x_{\mathrm{treatment}}/x_{\mathrm{baseline}}$ 等于 1 表示没变；减去 1 得到“相对 baseline 多了几分之几”，乘 $100\%$ 变成百分数。
 例如 p99 TTFT 从 800 ms 变成 680 ms（教学数字）：$680\div800=0.85$，$0.85-1=-0.15$，即 $-15\%$；吞吐从 1000 token/s 变成 1080 token/s：$1080\div1000=1.08$，$1.08-1=0.08$，即 $+8\%$。
 
-**核对：**与 `examples/ch10_benchmark_reasoning.py` 的 `compare_runs`（`throughput_change_pct`、`p99_latency_change_pct`）写法一致：`treatment / baseline - 1` 再乘 100。
+**核对：** 与 `examples/ch10_benchmark_reasoning.py` 的 `compare_runs`（`throughput_change_pct`、`p99_latency_change_pct`）写法一致：`treatment / baseline - 1` 再乘 100。
 
 对于 latency，负 change 是改善；对于 throughput，正 change 是改善。报告中必须明确方向。
 
@@ -1728,15 +1728,15 @@ $$
 
 $\mathrm{thr}_{\mathrm{user}}$ 的单位为 token/(s·user)，$\mathrm{thr}_{\mathrm{GPU}}$ 为 token/(s·GPU)。
 
-**白话：**把总的输出速度平摊到每个用户、每张卡上，看“一个用户能分到多快”“一张卡产出多快”。
+**白话：** 把总的输出速度平摊到每个用户、每张卡上，看“一个用户能分到多快”“一张卡产出多快”。
 
-**其中：**$\mathrm{thr}_{\mathrm{out}}$ 同 10.3.1；$n_{\mathrm{users}}$ 是用户数（或并发数，user）；$n_{\mathrm{GPU}}$ 是 GPU 数（GPU）。
+**其中：** $\mathrm{thr}_{\mathrm{out}}$ 同 10.3.1；$n_{\mathrm{users}}$ 是用户数（或并发数，user）；$n_{\mathrm{GPU}}$ 是 GPU 数（GPU）。
 
-**怎么算出来：**两式都只是一次除法，单位跟着分母走：$\frac{\mathrm{token/s}}{\mathrm{user}}=\mathrm{token/(s\cdot user)}$，$\frac{\mathrm{token/s}}{\mathrm{GPU}}=\mathrm{token/(s\cdot GPU)}$。
+**怎么算出来：** 两式都只是一次除法，单位跟着分母走：$\frac{\mathrm{token/s}}{\mathrm{user}}=\mathrm{token/(s\cdot user)}$，$\frac{\mathrm{token/s}}{\mathrm{GPU}}=\mathrm{token/(s\cdot GPU)}$。
 取教学数字 $\mathrm{thr}_{\mathrm{out}}=4000$ token/s、$n_{\mathrm{users}}=50$、$n_{\mathrm{GPU}}=8$：
 $\mathrm{thr}_{\mathrm{user}}=4000\div50=80$ token/(s·user)，$\mathrm{thr}_{\mathrm{GPU}}=4000\div8=500$ token/(s·GPU)。总产出不变时，GPU 越多，$\mathrm{thr}_{\mathrm{GPU}}$ 越低。
 
-**核对：**`vllm/benchmarks/sweep/plot_pareto.py` 的 `_prepare_records` 从 `output_throughput` 取出 `throughput`，按 `tokens_per_user = throughput / user_count`、`tokens_per_gpu = throughput / gpu_count` 计算，与上面两式同形。
+**核对：** `vllm/benchmarks/sweep/plot_pareto.py` 的 `_prepare_records` 从 `output_throughput` 取出 `throughput`，按 `tokens_per_user = throughput / user_count`、`tokens_per_gpu = throughput / gpu_count` 计算，与上面两式同形。
 
 **工具行为与物理含义需要分开。** `_infer_user_count` 优先使用指定字段，否则用
 `request_rate`，最后才回退到 peak concurrency（`max_concurrent_requests`）。但 request/s 不是用户数：
@@ -1800,12 +1800,12 @@ GPU 数可由显式字段或 `_infer_gpu_count` 按 $n_{\mathrm{GPU}}=\mathrm{TP
 
 固定 `throughput >= baseline * 0.99` 在噪声 3% 的机器上会频繁误报。
 
-**白话：**这条阈值只允许新结果比 baseline 低 1%；如果机器自己的波动就有 3%，那么什么都没改，一次测量也常常低于阈值，被判成“回归”。
+**白话：** 这条阈值只允许新结果比 baseline 低 1%；如果机器自己的波动就有 3%，那么什么都没改，一次测量也常常低于阈值，被判成“回归”。
 
-**其中：**“噪声 3%”指单次测量相对均值的标准差 $\sigma=3\%$（本节局部符号），容差是 $1\%$；$\Phi(z)$ 是标准正态分布的累积概率（本节局部符号），$\Phi(z)$ 表示正态随机量不超过 $z$ 个标准差的概率。
+**其中：** “噪声 3%”指单次测量相对均值的标准差 $\sigma=3\%$（本节局部符号），容差是 $1\%$；$\Phi(z)$ 是标准正态分布的累积概率（本节局部符号），$\Phi(z)$ 表示正态随机量不超过 $z$ 个标准差的概率。
 下面的数字建立在两条教学假设上：测量误差服从均值为 0 的正态分布，各次测量相互独立；真实噪声未必如此。
 
-**怎么算出来：**“误报”指什么都没改、测量值却落到阈值以下。分两种情形：
+**怎么算出来：** “误报”指什么都没改、测量值却落到阈值以下。分两种情形：
 
 1. **baseline 近似等于真值**（例如取自很长的历史均值，自身误差可以忽略）：新测量相对 baseline 的偏差服从标准差 $\sigma=3\%$ 的正态分布，阈值在 $-1\%$，
    误报概率是 $\Phi\!\left(\frac{-1\%}{3\%}\right)=\Phi(-0.333)\approx0.369$，约 37%；
@@ -1814,7 +1814,7 @@ GPU 数可由显式字段或 `_infer_gpu_count` 按 $n_{\mathrm{GPU}}=\mathrm{TP
 
 两种情形下，每 10 次什么都没改的比较里都约有 4 次误报。单位检查：容差与 $\sigma$ 都是相对均值的百分数，相除得到无单位的 $z$ 值。
 
-**核对：**不对应 vLLM 源码，可以在 Python 里手算复核：`statistics.NormalDist().cdf(-1/3)` 为 $0.3694$，`statistics.NormalDist().cdf(-1/(3*2**0.5))` 为 $0.4068$。
+**核对：** 不对应 vLLM 源码，可以在 Python 里手算复核：`statistics.NormalDist().cdf(-1/3)` 为 $0.3694$，`statistics.NormalDist().cdf(-1/(3*2**0.5))` 为 $0.4068$。
 
 更稳妥的方法是建立
 历史分布、控制运行环境、使用重复样本并为不同 benchmark 设置不同容差。阈值也不能掩盖
