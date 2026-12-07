@@ -1,4 +1,5 @@
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +80,7 @@ class BuildHtmlPdfTests(unittest.TestCase):
             self.assertIn('src="data:image/svg+xml;base64,', embedded)
             self.assertIn('src="https://example.com/a.png"', embedded)
 
+    @unittest.skipUnless(shutil.which("pandoc"), "pandoc is required")
     def test_build_site_standalone_and_print_html(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
