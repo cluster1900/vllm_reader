@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="vLLM 源码教程：从 Transformer 推理到调度、KV Cache、PagedAttention 与多 GPU。" />
+    <meta name="description" content="vLLM 源码教程：从 Transformer 推理到调度、KV Cache、PagedAttention 与多 GPU，提供在线阅读与 EPUB / PDF / 离线 HTML 下载。" />
     <meta name="theme-color" content="#f5f7fb" />
     <title>vLLM 源码教程 · 把一次生成读成一条系统调用链</title>
     <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
@@ -14,11 +14,12 @@
     <header class="site-header" data-header>
       <a class="brand" href="#top" aria-label="回到首页">
         <span class="brand-mark">v</span>
-        <span><strong>vLLM Reader</strong><small>源码教程 · 公开版</small></span>
+        <span><strong>vLLM Reader</strong><small>源码教程 · 在线版</small></span>
       </a>
       <nav class="top-nav" aria-label="主导航">
-        <a href="#book">这本书</a>
+        <a href="read/reading-guide.html">在线阅读</a>
         <a href="#chapters">章节</a>
+        <a href="#downloads">下载电子书</a>
         <a href="#evidence">方法</a>
         <a href="#about">关于作者</a>
         <a class="nav-github" href="https://github.com/cluster1900/vllm_reader" target="_blank" rel="noreferrer">GitHub ↗</a>
@@ -31,15 +32,16 @@
         <div class="hero-copy reveal">
           <p class="eyebrow"><span class="live-dot"></span> vLLM V1 · 源码基线 04493a58</p>
           <h1>把一次生成，<span class="title-phrase">读成一条</span><strong><span class="title-phrase">可验证的</span><span class="title-phrase">系统调用链。</span></strong></h1>
-          <p class="hero-lede">一份从 Transformer 推理出发，沿着 EngineCore、Scheduler、KV Cache、Attention Backend 和多 GPU 执行栈走到源码现场的中文教程。</p>
+          <p class="hero-lede">面向刚上手的新人读者：从 Transformer 推理出发，沿着 EngineCore、Scheduler、KV Cache、Attention Backend 和多 GPU 执行栈走到最新源码现场。</p>
           <div class="hero-actions">
-            <a class="button button-primary" href="#chapters">开始阅读 <span>↓</span></a>
-            <a class="button button-quiet" href="https://github.com/cluster1900/vllm_reader/blob/main/book/reading-guide.md" target="_blank" rel="noreferrer">先看阅读指南 ↗</a>
+            <a class="button button-primary" href="read/reading-guide.html">在线阅读全书 <span>→</span></a>
+            <a class="button button-quiet" href="https://github.com/cluster1900/vllm_reader/releases/latest" target="_blank" rel="noreferrer">下载 EPUB / PDF / HTML ↗</a>
           </div>
           <div class="hero-meta">
             <span><b>10</b> 个章节</span>
             <span><b>11</b> 个教学程序</span>
-            <span><b>1</b> 条主线</span>
+            <span><b>279</b> 张架构图</span>
+            <span><b>4</b> 种交付格式</span>
           </div>
         </div>
         <div class="hero-art reveal reveal-delay">
@@ -56,9 +58,9 @@
 
       <section class="signal-strip shell reveal" aria-label="项目状态">
         <div><span class="signal-label">研究范围</span><strong>vLLM V1 / NVIDIA GPU 主线</strong></div>
-        <div><span class="signal-label">文档状态</span><strong><i class="status-dot"></i> 10 章 draft · 持续复核</strong></div>
+        <div><span class="signal-label">文档状态</span><strong><i class="status-dot"></i> 10 章 draft · 多轮复核</strong></div>
         <div><span class="signal-label">固定版本</span><strong class="mono">04493a58 · 2026-12-07</strong></div>
-        <div><span class="signal-label">交付形态</span><strong>Web · Markdown · EPUB</strong></div>
+        <div><span class="signal-label">交付形态</span><strong>在线阅读 · EPUB · PDF · HTML</strong></div>
       </section>
 
       <section id="book" class="section shell">
@@ -114,26 +116,56 @@
             <p class="kicker">03 / THE READING MAP</p>
             <h2>十章，从输入到优化。</h2>
           </div>
-          <p>先建立一条能复述的端到端主线，再按需进入调度、显存、GPU 执行和分布式系统。每章都绑定同一个 vLLM revision。</p>
+          <p>点击任意章节即可直接在浏览器在线阅读（内置预渲染矢量图示与公式），也可查阅<a class="inline-link" href="read/terms.html">术语表</a>与<a class="inline-link" href="read/notation.html">符号约定</a>。</p>
         </div>
         <div class="chapter-grid">
-          <a class="chapter-card chapter-card-featured reveal" href="https://github.com/cluster1900/vllm_reader/blob/main/book/01-transformer-inference/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">01</span><span class="chapter-status">基础</span><h3>从 Transformer 到<br />大模型推理</h3><p>一段文本如何变成一个又一个输出 token？</p><span class="chapter-arrow">↗</span></a>
-          <a class="chapter-card reveal reveal-delay-1" href="https://github.com/cluster1900/vllm_reader/blob/main/book/02-vllm-architecture/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">02</span><span class="chapter-status">全景</span><h3>vLLM 全景与请求生命周期</h3><p>一次请求经过哪些对象、线程、进程和设备？</p><span class="chapter-arrow">↗</span></a>
-          <a class="chapter-card reveal reveal-delay-2" href="https://github.com/cluster1900/vllm_reader/blob/main/book/03-engine-core/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">03</span><span class="chapter-status">控制面</span><h3>Engine 与 EngineCore</h3><p>谁驱动主循环，谁负责一轮执行完成？</p><span class="chapter-arrow">↗</span></a>
-          <a class="chapter-card reveal" href="https://github.com/cluster1900/vllm_reader/blob/main/book/04-scheduler/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">04</span><span class="chapter-status">调度</span><h3>Scheduler 与 Continuous Batching</h3><p>当前 step 到底应该计算谁？</p><span class="chapter-arrow">↗</span></a>
-          <a class="chapter-card chapter-card-accent reveal reveal-delay-1" href="https://github.com/cluster1900/vllm_reader/blob/main/book/05-kv-cache/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">05</span><span class="chapter-status">内存</span><h3>KV Cache 内存管理</h3><p>历史 token 如何放进有限显存，又如何被复用？</p><span class="chapter-arrow">↗</span></a>
-          <a class="chapter-card reveal reveal-delay-2" href="https://github.com/cluster1900/vllm_reader/blob/main/book/06-paged-attention/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">06</span><span class="chapter-status">寻址</span><h3>PagedAttention 与 Attention Backend</h3><p>分散的 KV block 如何仍被看成一条历史序列？</p><span class="chapter-arrow">↗</span></a>
-          <a class="chapter-card reveal" href="https://github.com/cluster1900/vllm_reader/blob/main/book/07-model-execution/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">07</span><span class="chapter-status">执行</span><h3>Executor、Worker 与 Model Runner</h3><p>谁把调度结果真正变成 GPU 工作？</p><span class="chapter-arrow">↗</span></a>
-          <a class="chapter-card reveal reveal-delay-1" href="https://github.com/cluster1900/vllm_reader/blob/main/book/08-compile-cuda-graph/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">08</span><span class="chapter-status">优化</span><h3>异步执行、Compile 与 CUDA Graph</h3><p>怎样减少 CPU 准备和 kernel launch 的等待？</p><span class="chapter-arrow">↗</span></a>
-          <a class="chapter-card reveal reveal-delay-2" href="https://github.com/cluster1900/vllm_reader/blob/main/book/09-distributed/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">09</span><span class="chapter-status">并行</span><h3>分布式与多 GPU 推理</h3><p>谁拥有状态，谁计算结果，谁必须通信？</p><span class="chapter-arrow">↗</span></a>
-          <a class="chapter-card chapter-card-dark reveal" href="https://github.com/cluster1900/vllm_reader/blob/main/book/10-experiments/README.md" target="_blank" rel="noreferrer"><span class="chapter-no">10</span><span class="chapter-status">验证</span><h3>实验、性能分析与优化</h3><p>如何知道瓶颈在哪里，并证明改动有效？</p><span class="chapter-arrow">↗</span></a>
+          <a class="chapter-card chapter-card-featured reveal" href="read/01-transformer-inference.html"><span class="chapter-no">01</span><span class="chapter-status">基础</span><h3>从 Transformer 到<br />大模型推理</h3><p>一段文本如何变成一个又一个输出 token？</p><span class="chapter-arrow">→</span></a>
+          <a class="chapter-card reveal reveal-delay-1" href="read/02-vllm-architecture.html"><span class="chapter-no">02</span><span class="chapter-status">全景</span><h3>vLLM 全景与请求生命周期</h3><p>一次请求经过哪些对象、线程、进程和设备？</p><span class="chapter-arrow">→</span></a>
+          <a class="chapter-card reveal reveal-delay-2" href="read/03-engine-core.html"><span class="chapter-no">03</span><span class="chapter-status">控制面</span><h3>Engine 与 EngineCore</h3><p>谁驱动主循环，谁负责一轮执行完成？</p><span class="chapter-arrow">→</span></a>
+          <a class="chapter-card reveal" href="read/04-scheduler.html"><span class="chapter-no">04</span><span class="chapter-status">调度</span><h3>Scheduler 与 Continuous Batching</h3><p>当前 step 到底应该计算谁？</p><span class="chapter-arrow">→</span></a>
+          <a class="chapter-card chapter-card-accent reveal reveal-delay-1" href="read/05-kv-cache.html"><span class="chapter-no">05</span><span class="chapter-status">内存</span><h3>KV Cache 内存管理</h3><p>历史 token 如何放进有限显存，又如何被复用？</p><span class="chapter-arrow">→</span></a>
+          <a class="chapter-card reveal reveal-delay-2" href="read/06-paged-attention.html"><span class="chapter-no">06</span><span class="chapter-status">寻址</span><h3>PagedAttention 与 Attention Backend</h3><p>分散的 KV block 如何仍被看成一条历史序列？</p><span class="chapter-arrow">→</span></a>
+          <a class="chapter-card reveal" href="read/07-model-execution.html"><span class="chapter-no">07</span><span class="chapter-status">执行</span><h3>Executor、Worker 与 Model Runner</h3><p>谁把调度结果真正变成 GPU 工作？</p><span class="chapter-arrow">→</span></a>
+          <a class="chapter-card reveal reveal-delay-1" href="read/08-compile-cuda-graph.html"><span class="chapter-no">08</span><span class="chapter-status">优化</span><h3>异步执行、Compile 与 CUDA Graph</h3><p>怎样减少 CPU 准备和 kernel launch 的等待？</p><span class="chapter-arrow">→</span></a>
+          <a class="chapter-card reveal reveal-delay-2" href="read/09-distributed.html"><span class="chapter-no">09</span><span class="chapter-status">并行</span><h3>分布式与多 GPU 推理</h3><p>谁拥有状态，谁计算结果，谁必须通信？</p><span class="chapter-arrow">→</span></a>
+          <a class="chapter-card chapter-card-dark reveal" href="read/10-experiments.html"><span class="chapter-no">10</span><span class="chapter-status">验证</span><h3>实验、性能分析与优化</h3><p>如何知道瓶颈在哪里，并证明改动有效？</p><span class="chapter-arrow">→</span></a>
+        </div>
+      </section>
+
+      <section id="downloads" class="section shell downloads-section">
+        <div class="section-heading split-heading reveal">
+          <div>
+            <p class="kicker">04 / READ ANYWHERE</p>
+            <h2>在线阅读，或离线带走。</h2>
+          </div>
+          <p>每次推送到 <code>main</code> 都会由 GitHub Actions 自动重建在线阅读页；完整 EPUB3、A4 PDF 与单文件离线 HTML 在 GitHub Releases 提供下载。</p>
+        </div>
+        <div class="download-grid">
+          <a class="download-card reveal" href="read/reading-guide.html">
+            <span class="download-badge">WEB · AUTO-UPDATED</span>
+            <h3>在线阅读版</h3>
+            <p>全书 10 章 + 阅读指南 + 术语与符号表，内置深色模式与离线矢量 SVG 图/公式，无需外部 CDN。</p>
+            <span class="download-cta">立即打开阅读指南 <b>→</b></span>
+          </a>
+          <a class="download-card reveal reveal-delay-1" href="https://github.com/cluster1900/vllm_reader/releases/latest" target="_blank" rel="noreferrer">
+            <span class="download-badge">EPUB3 · E-READER</span>
+            <h3>EPUB 电子书</h3>
+            <p><code>vllm-source-guide.epub</code>，经 <code>check_epub.py</code> 逐 token 与 Markdown 比对校验，适合 Apple Books / Kindle / Calibre。</p>
+            <span class="download-cta">前往 Releases 下载 <b>↗</b></span>
+          </a>
+          <a class="download-card reveal reveal-delay-2" href="https://github.com/cluster1900/vllm_reader/releases/latest" target="_blank" rel="noreferrer">
+            <span class="download-badge">A4 PDF &amp; SINGLE HTML</span>
+            <h3>PDF 与单文件离线 HTML</h3>
+            <p><code>vllm-source-guide.pdf</code>（A4 含封面、层级书签与页码）与 <code>vllm-source-guide.html</code>（单文件双击离线阅读）。</p>
+            <span class="download-cta">前往 Releases 下载 <b>↗</b></span>
+          </a>
         </div>
       </section>
 
       <section id="evidence" class="evidence-section">
         <div class="shell evidence-layout">
           <div class="section-heading section-heading-light reveal">
-            <p class="kicker">04 / HOW TO TRUST IT</p>
+            <p class="kicker">05 / HOW TO TRUST IT</p>
             <h2>每一个结论，<br /><em>都留一条回到源码的路。</em></h2>
             <p>每章都标明源码版本、范围、相关测试与实验边界。2026-12-07 完成最新源码核对、面向初学者的内容精简和 CPU 教学实验；真实 GPU 运行验证尚未完成，十章保持 draft。</p>
             <a class="text-link" href="https://github.com/cluster1900/vllm_reader/blob/main/meta/source-revisions.md" target="_blank" rel="noreferrer">查看源码版本记录 ↗</a>
@@ -149,13 +181,13 @@
 
       <section class="paths-section section shell">
         <div class="section-heading split-heading reveal">
-          <div><p class="kicker">05 / PICK A PATH</p><h2>按你的问题进入。</h2></div>
+          <div><p class="kicker">06 / PICK A PATH</p><h2>按你的问题进入。</h2></div>
           <p>如果你还不知道从哪一章开始，下面三条路线足够覆盖最常见的阅读目标。</p>
         </div>
         <div class="path-grid">
-          <a class="path-card path-card-primary reveal" href="#chapters"><span class="path-icon">↗</span><small>01 / 建立主干</small><h3>我想看懂一次请求</h3><p>01 → 02 → 03 → 04 → 05 → 06 → 07</p><span class="path-cta">从请求入口读到模型执行 <b>→</b></span></a>
-          <a class="path-card reveal reveal-delay-1" href="#chapters"><span class="path-icon">▦</span><small>02 / 进入执行</small><h3>我想知道 GPU 在忙什么</h3><p>04 → 05 → 06 → 07 → 08</p><span class="path-cta">追踪 token 到 kernel <b>→</b></span></a>
-          <a class="path-card reveal reveal-delay-2" href="#chapters"><span class="path-icon">⌁</span><small>03 / 面向生产</small><h3>我想做性能分析</h3><p>07 → 08 → 09 → 10</p><span class="path-cta">从执行到可复现实验 <b>→</b></span></a>
+          <a class="path-card path-card-primary reveal" href="read/01-transformer-inference.html"><span class="path-icon">↗</span><small>01 / 建立主干</small><h3>我想看懂一次请求</h3><p>01 → 02 → 03 → 04 → 05 → 06 → 07</p><span class="path-cta">从第 01 章开始在线阅读 <b>→</b></span></a>
+          <a class="path-card reveal reveal-delay-1" href="read/04-scheduler.html"><span class="path-icon">▦</span><small>02 / 进入执行</small><h3>我想知道 GPU 在忙什么</h3><p>04 → 05 → 06 → 07 → 08</p><span class="path-cta">从第 04 章追踪到 kernel <b>→</b></span></a>
+          <a class="path-card reveal reveal-delay-2" href="read/07-model-execution.html"><span class="path-icon">⌁</span><small>03 / 面向生产</small><h3>我想做性能分析</h3><p>07 → 08 → 09 → 10</p><span class="path-cta">从第 07 章到可复现实验 <b>→</b></span></a>
         </div>
       </section>
 
@@ -167,7 +199,7 @@
     </main>
 
     <footer class="site-footer shell">
-      <span>© 2026 Hawk Wu · vLLM Reader Project</span>
+      <span>© 2026 Hawk Wu · vLLM Reader Project · <a href="read/terms.html">术语表</a> · <a href="read/notation.html">符号约定</a></span>
       <span>Built from <a href="https://github.com/cluster1900/vllm_reader" target="_blank" rel="noreferrer">cluster1900/vllm_reader</a> · <a href="https://github.com/vllm-project/vllm/tree/04493a58325153c58b373ef0546ddc87a6ef036a" target="_blank" rel="noreferrer">source revision ↗</a></span>
     </footer>
     <script src="main.js"></script>

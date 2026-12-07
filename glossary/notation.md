@@ -410,9 +410,9 @@ $$
 M_{\mathrm{tok}}=2\,L\,H_{\mathrm{kv}}\,d_h\,b_{\mathrm{elem}}
 $$
 
-**白话：**生成一个 token 要在每一层记下它的 K 和 V，这个公式数的是“一个 token 的 KV 要占多少字节”。
+**白话：** 生成一个 token 要在每一层记下它的 K 和 V，这个公式数的是“一个 token 的 KV 要占多少字节”。
 
-**其中：**$L$ 是层数；$H_{\mathrm{kv}}$ 是 KV head 数；$d_h$ 是单个 head 的宽度（元素）；$b_{\mathrm{elem}}$ 是每个元素的字节数；
+**其中：** $L$ 是层数；$H_{\mathrm{kv}}$ 是 KV head 数；$d_h$ 是单个 head 的宽度（元素）；$b_{\mathrm{elem}}$ 是每个元素的字节数；
 前面的 $2$ 表示 K 和 V 两份。
 
 **怎么算出来：**
@@ -429,7 +429,7 @@ $$
 
 单位检查：元素数 $\times$ byte/元素 = byte，因为数的是“每个 token”，所以是 byte/token。
 
-**核对：**与 ch01、ch05 里的 KV 字节数算例一致。
+**核对：** 与 ch01、ch05 里的 KV 字节数算例一致。
 
 ## 7 配图规则
 

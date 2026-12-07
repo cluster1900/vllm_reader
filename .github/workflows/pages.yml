@@ -1,0 +1,79 @@
+name: pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout vllm_reader
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install Pandoc 3.9
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/pandoc.deb" \
+            https://github.com/jgm/pandoc/releases/download/3.9/pandoc-3.9-1-amd64.deb
+          echo "f95d6e280da0daec1297bc2608bd537de563eadc31b56088d258532abcd257f4  ${RUNNER_TEMP}/pandoc.deb" | sha256sum -c -
+          sudo dpkg -i "${RUNNER_TEMP}/pandoc.deb"
+
+      - name: Install Mermaid CLI and MathJax
+        run: pnpm install --frozen-lockfile
+
+      - name: Install CJK fonts for Mermaid diagrams
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk
+
+      - name: Build verified book stage and EPUB
+        run: python3 scripts/build_epub.py --keep-stage --skip-checks --workers 4
+
+      - name: Build GitHub Pages online HTML reader
+        run: python3 scripts/build_html.py --site-dir build/site
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
