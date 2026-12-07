@@ -1,12 +1,14 @@
 # 第 03 章实验记录：EngineCore 控制流模型
 
-2026-10-08 复跑：本章 CPU 教学程序与测试结果见
-[全项目文档复核记录](../meta/full-document-review-2026-10-08.md)。以下历史观察保留原日期；
-待执行的 GPU 步骤仍是实验方案，不表示已经运行。
+本记录仅验证不依赖 GPU 的纯 Python 教学程序与单元测试；真实 vLLM GPU / 多进程运行时路径尚未执行，因此第 03 章保持 `draft`。
 
-2026-09-08 全书复核补记：本地 CPU 重跑的版本、环境、命令与结果统一记录在
-[全书检查报告](../meta/full-book-review-2026-09-08.md)。下文历史输出保留原日期；GPU
-实验表格是待执行模板，空白不代表零值或测试通过。
+- Source commit: `04493a58325153c58b373ef0546ddc87a6ef036a`
+- Date: `2026-12-07`
+- Hardware: `x86_64` CPU（无可用 GPU）
+- OS / driver / CUDA / Python / PyTorch: Linux 6.18.65 / 无 GPU 驱动 / CUDA 不可用 / Python 3.12.16 / PyTorch 未执行
+- vLLM install mode: 仅静态只读读取同级 `../vllm`
+- Model: 纯 Python 标准库教学模型（无模型权重）
+- Status: CPU 教学实验与 8 个单元测试已验证；真实 GPU 与在线多进程运行路径待验证
 
 ## 目的
 
@@ -19,25 +21,28 @@
 5. `keep` pause 冻结调度，resume 后请求继续；
 6. executor failure 是进程级致命事件，零秒 shutdown 则立即 abort。
 
-## 运行命令
+## Command
 
 ```bash
 python3 examples/ch03_engine_core_loop.py
 python3 -m unittest tests/test_ch03_engine_core_loop.py
 ```
 
-## 预期演示输出
+## Expected observation
+
+- 演示程序输出 4 个 tick：第 1 轮（`tick=0`）只提交 batch 返回 `None`；第 2、3 轮边提交新批边按 FIFO 结算旧批；第 4 轮不再提交工作，仅排空队列并产出 `finish_reason='length'`。
+- `tests/test_ch03_engine_core_loop.py` 中 8 个单元测试全部通过。
+
+## Actual observation
 
 ```text
 tick=0 launched=True queue=1 outputs=None
-tick=1 launched=True queue=1 outputs=(EngineCoreOutput(... token_ids=(100,) ...),)
-tick=2 launched=True queue=1 outputs=(EngineCoreOutput(... token_ids=(101,) ...),)
-tick=3 launched=False queue=0 outputs=(EngineCoreOutput(... token_ids=(102,), finish_reason='length'),)
+tick=1 launched=True queue=1 outputs=(EngineCoreOutput(request_id='req-0', token_ids=(100,), finish_reason=None),)
+tick=2 launched=True queue=1 outputs=(EngineCoreOutput(request_id='req-0', token_ids=(101,), finish_reason=None),)
+tick=3 launched=False queue=0 outputs=(EngineCoreOutput(request_id='req-0', token_ids=(102,), finish_reason='length'),)
 ```
 
-第一轮只提交 batch 而没有请求输出；第二、三轮在提交新 batch 的同时结算更老的
-batch；最后一轮不再提交工作，只排空队列。这正是“异步形状”与“真正保持多个在途
-batch”的区别。
+`python3 -m unittest tests/test_ch03_engine_core_loop.py`：8 个测试全部通过（`OK`）。
 
 ## 与上游源码的对应关系
 
@@ -51,11 +56,13 @@ batch”的区别。
 | `MessageType` | `EngineCoreRequestType` |
 | `ShutdownState` | `EngineShutdownState` |
 
-教学模型没有模拟真实 Scheduler 的 token budget、KV block、structured output、推测
-解码、DP wave、ZMQ 序列化与 GPU 并发。因此它只能验证控制流解释，不能替代上游测试
-或真实 GPU 性能实验。
+## Conclusion
 
-## 结果
+上述 6 条控制流不变量均已通过纯 CPU 教学程序与单元测试复现验证。
 
-本机 Python 标准库测试通过。真实 vLLM 初始化、GPU Future 完成时序、进程信号和
-NVIDIA trace 尚未验证，因此章节状态保持 `draft`。
+## Limitations
+
+- **未覆盖的机制**：教学模型未模拟真实 Scheduler 的 token budget、KV block、structured output（含 `deferred_step`）、PP 空槽准入（`_wait_for_new_request`）、推测解码、DP wave、ZMQ 序列化、CUDA stream 与 collective，只验证控制流顺序，不代表性能。
+- **待执行的 GPU / 在线验证清单**：
+  - 在真实 NVIDIA GPU 上采集 Future、CUDA stream 与 `batch_queue` 时间线。
+  - 启动真实在线服务，验证 `SIGTERM`/`SIGINT` 退出排空、ZMQ 两跳通信、`/health_generate` 与 `EngineDeadError` 传播。

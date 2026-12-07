@@ -266,7 +266,9 @@ class TeachingEngineCore:
             future = self.executor.execute_model(scheduled, non_block=True)
             queue.appendleft((future, scheduled, future))
             model_executed = scheduled.total_num_scheduled_tokens > 0
-            if len(queue) < self.batch_queue_size and self.scheduler.can_schedule():
+            if len(queue) < self.batch_queue_size and (
+                model_executed or self.scheduler.can_schedule()
+            ):
                 return None, model_executed
 
         elif not queue:

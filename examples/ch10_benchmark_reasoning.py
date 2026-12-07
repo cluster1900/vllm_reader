@@ -35,8 +35,12 @@ def percentile(values: Sequence[float], q: float) -> float:
 class RequestTrace:
     """Client event timestamps; default teaching case is one token per event.
 
-    Real SSE traces must supply completion_tokens from usage/tokenization and
-    last_response_time when the endpoint includes a later usage-only event.
+    In vLLM (04493a58), completions/chat/responses streaming adapters end E2EL
+    at the last output-token event — trailing usage-only or terminal frames do
+    not extend E2EL — so real vLLM SSE traces only need ``completion_tokens``
+    from usage/tokenization. ``last_response_time`` is an optional override
+    strictly for legacy or non-vLLM endpoints that timestamp a trailing
+    non-token frame.
     """
 
     arrival_time: float

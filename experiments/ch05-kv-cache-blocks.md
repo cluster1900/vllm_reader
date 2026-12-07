@@ -1,12 +1,6 @@
 # 第 05 章实验：KV Cache 容量、共享与回收
 
-2026-10-08 复跑：本章 CPU 教学程序与测试结果见
-[全项目文档复核记录](../meta/full-document-review-2026-10-08.md)。以下历史观察保留原日期；
-待执行的 GPU 步骤仍是实验方案，不表示已经运行。
-
-2026-09-08 全书复核补记：本地 CPU 重跑的版本、环境、命令与结果统一记录在
-[全书检查报告](../meta/full-book-review-2026-09-08.md)。下文历史输出保留原日期；GPU
-实验表格是待执行模板，空白不代表零值或测试通过。
+状态说明（2026-12-07，上游 commit `04493a58`）：本章纯 Python 教学程序与 10 个 CPU 单元测试可在本地确定性复现；当前机器没有可用的 vLLM NVIDIA GPU runtime，下文涉及 GPU 的步骤与空白表格均为待执行实验模板，不代表已经运行或测试通过。
 
 本实验分为不依赖 GPU 的确定性部分，以及需要 NVIDIA GPU 和可运行 vLLM 环境的动态部分。
 所有性能结果必须记录上游 commit、模型、GPU、启动参数、请求分布和重复次数。
@@ -14,8 +8,8 @@
 ## 1. 基线
 
 ```text
-source commit: 5893426b88f7b3cd21101d194eb1c6f0a6f0e27b
-verified date: 2026-09-07
+source commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+verified date: 2026-12-07
 ```
 
 记录环境：
@@ -99,7 +93,8 @@ Maximum concurrency
 5. `page_size_padded` 与 layout；
 6. 多 cache group 的 packed bytes per block；
 7. null block 保留；
-8. `num_gpu_blocks_override`。
+8. `num_gpu_blocks_override`；
+9. 是否启用 `enable_extensible_kv_cache`（CUDA/ROCm 上默认启用时，`gpu_memory_utilization` 默认解析为 `1.0`，最终块数在 warmup 与 CUDA Graph 捕获后的 `finalize_extensible_kv_cache` / `extend_kv_cache` 阶段确定）。
 
 ## 5. Prefix sharing 实验
 

@@ -34,14 +34,24 @@ class RequestTraceTests(unittest.TestCase):
         self.assertAlmostEqual(trace.itls[0], 0.3)
         self.assertEqual(summarize([trace], 1.0).total_output_tokens, 4)
 
-    def test_usage_only_tail_changes_e2el_but_not_itl(self):
-        trace = RequestTrace(
+    def test_explicit_last_response_time_override_for_non_vllm_endpoint(self):
+        # vLLM's completions/chat/responses streaming adapters stop E2EL at the
+        # last output-token event (trailing usage-only/terminal frames do not
+        # extend E2EL); last_response_time is only an optional override for
+        # legacy or non-vLLM endpoints that timestamp a trailing non-token frame.
+        default_trace = RequestTrace(
+            0.0, 0.0, (0.2, 0.5), 4, completion_tokens=4
+        )
+        self.assertAlmostEqual(default_trace.e2el, 0.5)
+        self.assertAlmostEqual(default_trace.tpot, 0.1)
+
+        override_trace = RequestTrace(
             0.0, 0.0, (0.2, 0.5), 4,
             completion_tokens=4, last_response_time=0.8,
         )
-        self.assertAlmostEqual(trace.e2el, 0.8)
-        self.assertAlmostEqual(trace.tpot, 0.2)
-        self.assertAlmostEqual(trace.itls[0], 0.3)
+        self.assertAlmostEqual(override_trace.e2el, 0.8)
+        self.assertAlmostEqual(override_trace.tpot, 0.2)
+        self.assertAlmostEqual(override_trace.itls[0], 0.3)
 
     def test_response_end_cannot_precede_content(self):
         with self.assertRaises(ValueError):

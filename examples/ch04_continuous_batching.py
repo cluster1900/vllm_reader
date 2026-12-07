@@ -178,23 +178,26 @@ class TeachingScheduler:
             self.waiting.append(request)
 
     def _fit_running_allocation(
-        self, request: Request, num_new_tokens: int
-    ) -> tuple[bool, list[str]]:
+        self, request: Request, num_new_tokens: int, current_index: int = 0
+    ) -> tuple[bool, list[str], int]:
         preempted: list[str] = []
         needed = max(request.num_computed_tokens + num_new_tokens - request.kv_tokens, 0)
         while self.used_kv_tokens + needed > self.kv_capacity_tokens:
             if not self.running:
-                return False, preempted
+                return False, preempted, current_index
             victim = self._victim()
+            victim_index = self.running.index(victim)
             preempted.append(victim.request_id)
             self._preempt(victim)
+            if victim_index < current_index:
+                current_index -= 1
             if victim is request:
-                return False, preempted
+                return False, preempted, current_index
             needed = max(
                 request.num_computed_tokens + num_new_tokens - request.kv_tokens, 0
             )
         request.kv_tokens += needed
-        return True, preempted
+        return True, preempted, current_index
 
     def _waiting_allocation_sizes(
         self, request: Request, num_new_tokens: int
@@ -240,7 +243,9 @@ class TeachingScheduler:
                 index += 1
                 continue
 
-            fitted, victims = self._fit_running_allocation(request, num_new_tokens)
+            fitted, victims, index = self._fit_running_allocation(
+                request, num_new_tokens, index
+            )
             preempted.extend(victims)
             for victim_id in victims:
                 prior = next(
@@ -253,6 +258,11 @@ class TeachingScheduler:
                         prior.num_tokens + self.draft_slots_per_request
                     )
             if not fitted:
+                if (
+                    self.policy == SchedulingPolicy.PRIORITY
+                    and request.status == RequestStatus.PREEMPTED
+                ):
+                    continue
                 break
             scheduled.append(
                 ScheduledRequest(

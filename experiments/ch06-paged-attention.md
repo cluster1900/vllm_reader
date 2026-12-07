@@ -1,12 +1,6 @@
 # 第 06 章实验：分页寻址与 Attention Backend
 
-2026-10-08 复跑：本章 CPU 教学程序与测试结果见
-[全项目文档复核记录](../meta/full-document-review-2026-10-08.md)。以下历史观察保留原日期；
-待执行的 GPU 步骤仍是实验方案，不表示已经运行。
-
-2026-09-08 全书复核补记：本地 CPU 重跑的版本、环境、命令与结果统一记录在
-[全书检查报告](../meta/full-book-review-2026-09-08.md)。下文历史输出保留原日期；GPU
-实验表格是待执行模板，空白不代表零值或测试通过。
+状态说明（2026-12-07，上游 commit `04493a58`）：本章纯 Python 教学程序与 15 个 CPU 单元测试可在本地确定性复现；当前机器没有可用的 vLLM NVIDIA GPU runtime，下文涉及 GPU 的步骤与空白表格均为待执行实验模板，不代表已经运行或测试通过。
 
 本实验先用纯 Python 验证地址与数值契约，再给出需要 NVIDIA GPU 和可运行 vLLM 环境的
 动态核对步骤。不要把教学模型的耗时当作 kernel 性能。
@@ -14,8 +8,8 @@
 ## 1. 基线
 
 ```text
-source commit: 5893426b88f7b3cd21101d194eb1c6f0a6f0e27b
-verified date: 2026-09-07
+source commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+verified date: 2026-12-07
 ```
 
 ```bash
@@ -35,7 +29,7 @@ python3 examples/ch06_paged_addressing.py
 python3 -m unittest tests.test_ch06_paged_addressing -v
 ```
 
-预期：13 个测试通过。重点核对：
+预期：15 个测试通过。重点核对：
 
 - allocation block 32、kernel block 16 时，一个 manager ID 展开为两个 kernel ID；
 - 非连续块表 `[2, 5, 3]` 将逻辑位置 `0..9` 映射到
@@ -58,7 +52,7 @@ framework block size:
 kernel block size:
 ```
 
-源码会记录 `Using ... attention backend`。不要只看安装了哪些包；实际选择还受 head size、
+默认 `INFO` 日志在模型加载完成后输出汇总表 `Backends selected for <Model>`；若要查看每个候选 backend 的筛选与拒绝原因（`Using ... attention backend`），需开启 `VLLM_LOGGING_LEVEL=DEBUG`。不要只看安装了哪些包；实际选择还受 head size、
 dtype、KV dtype、block size、GPU capability、sliding window、MLA、sinks、非因果模式、
 KV connector、PCP/DCP 等条件影响。
 
@@ -159,10 +153,3 @@ slot = physical_block * manager_block_size + offset
 
 实验结论必须绑定本节基线。切换 commit 后，重新核对候选优先级、验证条件、metadata 字段和
 具体 kernel 调用，不能沿用旧版本结论。
-
-
-## v0.32.0 更新边界（2026-10-19）
-
-持久表与写 slot 先使用 manager 坐标；AttentionGroup 在 backend metadata 边界构造 kernel read table。
-连续拆页使用 size ratio，packed view 可能使用更大的 kernel_block_stride。教学程序新增非原地转换与
-stride 回归；不模拟真实 tensor view、GPU DCP 或 kernel。旧实验记录不是本次运行证据。

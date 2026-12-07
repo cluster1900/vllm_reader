@@ -3,14 +3,14 @@ title: "第06章 PagedAttention 与 Attention Backend"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 05caae03c20f69436ff7ec23ded339ea104f1a01
+source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
 source_branch: main
 source_dirty: false
-verified_at: 2026-11-10
+verified_at: 2026-12-07
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-10-08
+pedagogy_reviewed_at: 2026-12-07
 scope: "分页 KV 寻址、block table、slot mapping、attention metadata、backend 选择和当前 FlashAttention 路径"
 prerequisites:
   - 第01章
@@ -29,12 +29,13 @@ prerequisites:
 但 GPU 还需要把逻辑 token 位置翻译成真实缓存地址。本章完成这段连接，并继续追踪模型里的
 `Attention.forward()` 如何进入当前 revision 实际选择的 backend。
 
-这里必须先纠正一个常见但会妨碍源码阅读的简化：**PagedAttention 不是当前 vLLM 中唯一的
-某个 Python 类或某个固定 CUDA kernel。**它首先是一套“逻辑序列连续、物理 KV 分页”的
-寻址与执行契约。FlashAttention、FlashInfer、Triton 和平台专用实现都可能消费分页 KV；
-仓库中的 `vllm/v1/attention/ops/paged_attn.py` 也不是所有当前 GPU 路径的统一入口。
+先澄清一个常见误解：**PagedAttention 不是当前 vLLM 里唯一的某个 Python 类或某个固定
+CUDA kernel。**它首先是一套“逻辑序列连续、物理 KV 分页”的寻址与执行契约。FlashAttention、
+FlashInfer、Triton 和平台专用实现都消费分页 KV；仓库中的 `vllm/v1/attention/ops/paged_attn.py`
+只是特定路径使用的薄 helper，并不是所有 GPU 路径的统一入口。
 
-本章绑定源码 revision `05caae03c20f69436ff7ec23ded339ea104f1a01`（vLLM `main`，提交日期 2026-11-09，美国太平洋时间；2026-11-10 核对源码引用与行号），继续使用三种证据标签：
+本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，2026-12-07 核对），
+继续使用三种证据标签：
 
 - **源码事实**：能在固定 revision 的实现或测试中直接定位。
 - **设计含义**：由多个源码事实共同推出的系统解释。
@@ -44,60 +45,60 @@ prerequisites:
 
 读完本章后，你应该能够：
 
-1. 区分逻辑 token、逻辑 block、物理 KV block、allocation block、kernel block 和 CUDA
-   thread block。
+1. 区分逻辑 token block、Scheduler block 元数据、allocation block、kernel block、block table
+   和 CUDA thread block。
 2. 手算 `position -> block_table -> physical slot`。
 3. 解释为什么读历史 KV 使用 block table，而写本轮 KV 使用 slot mapping。
-4. 用 `query_start_loc` 和 `seq_lens` 还原 ragged batch 中每个请求的 query 与 context。
-5. 追踪 SchedulerOutput 如何进入 Model Runner，再成为 backend-specific metadata。
-6. 解释 `AttentionBackend`、metadata builder 和 implementation 的职责边界。
-7. 说明自动 backend 选择为什么是“候选排序 + 能力过滤”，而不是按名字写死。
+4. 用 `query_start_loc` 和 `seq_lens` 还原 ragged batch 中每个请求的 query 与历史上下文。
+5. 追踪 SchedulerOutput 如何进入 Model Runner，再经 `CommonAttentionMetadata` 成为
+   backend-specific metadata。
+6. 解释 `AttentionBackend`、`AttentionMetadataBuilder`、`AttentionMetadata` 与 `AttentionImpl`
+   四者的职责边界。
+7. 说明自动 backend 选择为什么是“平台候选排序 + 能力过滤”，而不是按名字写死。
 8. 精读当前 FlashAttention 路径中的独立 KV 写入和分页读取。
-9. 识别历史 PagedAttention 文档与当前实现之间的版本边界。
-10. 用 shape、地址、加载、归约和输出五层方法阅读 Triton/CUDA kernel。
+9. 识别历史 PagedAttention 文档与当前实现之间的边界。
+10. 用 shape、grid、地址翻译、online softmax 和性能五层方法阅读 Triton/CUDA kernel。
 
 ## 如何阅读本章
 
 PagedAttention 最适合借用操作系统虚拟内存的直觉：请求看到的是连续 token 位置，实际
 K/V 可以散落在不同物理 block；block table 负责把逻辑位置翻译成物理位置。它不是说
-attention 数学变了，而是 attention 读取历史 K/V 的寻址方式变了。
+attention 数学变了，而是 attention 读写历史 K/V 的寻址方式变了。
 
-阅读地址公式时，把除法和取模分别翻译成两个问题：这个 token 属于哪个 block，以及它
-位于 block 内第几个 slot。再把逻辑 block ID 通过 block table 换成物理 block ID，就能
-理解 slot mapping，而不需要先掌握 CUDA thread block 的细节。
+全章其实只沿着下面一条主线推进，读迷路时随时回到这里对照：
 
-第一次阅读停在“元数据如何到达 backend”；第二次再进入 prefill/decode kernel 路径；
-第三次才比较 FlashAttention、FlashInfer 等 backend。backend 名称会变，但逻辑位置、
-物理位置和元数据契约这三层长期更稳定。
+```text
+逻辑位置 pos
+  -> block table 查表得到物理 block b，取模得到页内偏移 off
+  -> 写本轮 K/V：扁平 slot_mapping（每个新 token 一个写槽位）
+  -> 读历史 K/V：kernel block table（每个请求一行物理块目录）
+  -> CommonAttentionMetadata -> Backend Metadata -> Attention Kernel
+```
 
-**先用数组理解地址。** `//` 是整除，`%` 是余数；stride 是索引增加 1 时在存储中
-跨过多少元素。gather 是按索引收集，scatter 是按索引分散写入。backend 是实现同一
-attention 接口的一套具体代码，metadata 是解释请求边界、长度和地址的数据。
+**先用普通数组理解地址。** `//` 是整除，`%` 是余数；stride 是索引增加 1 时在存储中跨过多少元素；
+gather 是按索引收集，scatter 是按索引分散写入；backend 是实现同一 attention 接口的一套具体代码，
+metadata 是告诉 kernel 每个请求的边界、长度和地址的辅助数据。
 
-**第一遍走法：** 读 6.1–6.8、6.10–6.13、6.16，并运行 6.20；6.19 的 kernel 分析
-留到第二遍。**停下来算：** $B_{\mathrm{blk}}=4$，表为 `[2,5,3]`，位置 $\mathrm{pos}=5$ 写到哪里？
-逻辑块 `5//4=1`，物理块 5，页内偏移 `5%4=1`，所以 slot=`5*4+1=21`，不是字节地址 21。
+**分两遍读效果最好：**
+
+- **第一遍抓主线：** 读 6.1–6.14、6.16.1–6.16.5，并运行 6.20 的纯 Python 教学模型；
+  6.5.1 的 packed layout、6.6.4–6.6.5 的滑窗与分块写入、6.7.2 的 DCP 槽位压缩、6.15 的自动选型规则、
+  6.16.6 的 DCP 分支与 6.19 的 kernel 拆解都可先略过。
+- **第二遍抠边界：** 补齐上面跳过的工程细节，对照 6.15 的 backend 选择规则，再做 6.24 的源码追踪与思考题。
+
+**动手热身：** 设 block 大小 $B_{\mathrm{blk}}=4$，请求的 block table 为 `[2, 5, 3]`，
+逻辑位置 $\mathrm{pos}=5$ 要写到哪里？逻辑块号 `5 // 4 = 1`，查表得物理块 `5`，页内偏移
+`5 % 4 = 1`，所以展平槽位 `slot = 5 * 4 + 1 = 21`（注意这是第 21 个 token 槽，不是第 21 字节）。
 
 ## 6.1 从一个不可能的连续数组开始
 
-假设为请求 A 配置的最大总长度为 8192 个 token，包含 prompt 和生成结果。一种朴素方案是在请求进入时为它预留一块能容纳
-8192 个 token 的连续 KV 内存：
+假设系统允许单个请求最长达到 8192 个 token（包含 prompt 和生成结果），而这条请求实际只用了
+137 个 token 就结束。在线服务无法预先知道输出长度：若请求一进来就预留 8192 个 token 的连续
+KV 内存，绝大部分空间都在空转；若先分一小块、不够再扩容，又必须找更大的连续空闲区并搬移已有
+KV。多请求并发到达、完成和抢占后，物理显存很快就会碎片化。
 
-```mermaid
-flowchart LR
-    A["request A enters"] --> R["reserve 8192 token slots"]
-    R --> U["actually uses 137 tokens"]
-    U --> W["most reserved memory is idle"]
-```
-
-> **读图方法：** 阅读“从一个不可能的连续数组开始”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从左向右建立顺序，第二遍再核对分支发生的条件。
-
-在线服务无法预先知道输出长度。若按最大长度预留，短请求浪费大量空间；若按当前长度分配并
-不断扩容，又需要寻找更大的连续区域或搬移已有 KV。多请求到达、完成和抢占后，物理空闲区还
-会变得零散。
-
-第 05 章的 block pool 解决了所有权问题：请求按需领取固定大小页面。代价是一个逻辑连续的
-序列在物理上不再连续：
+第 05 章的 block pool 解决了“按需分配、不用搬移”的问题：每个请求按固定页大小逐块领取物理
+block。代价是同一个逻辑连续的序列，在物理显存里不再连续：
 
 ```mermaid
 flowchart LR
@@ -110,20 +111,20 @@ flowchart LR
         P2["block 2: A 0-3"]
         P3["block 3: A 8-9"]
     end
-    L0 -. "table[0]=2" .-> P2
-    L1 -. "table[1]=5" .-> P0
-    L2 -. "table[2]=3" .-> P3
+    L0 -. "table[0] = 2" .-> P2
+    L1 -. "table[1] = 5" .-> P0
+    L2 -. "table[2] = 3" .-> P3
 ```
 
-> **读图方法：** 这张图用于压缩“从一个不可能的连续数组开始”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 左侧是请求 A 按顺序排列的逻辑 token 块，右侧是物理池中散落存放的真实 KV 块。
+> 虚线上的 `table[i]` 就是 block table 的映射关系：物理块 2、5、3 并不相邻（例子也避开了第 05 章
+> 保留的 null block 0），但按表顺着读，得到的仍是逻辑顺序 `0..9`。
 
-例子使用 block 2、5、3 存真实数据，避开第 05 章保留的 null block 0。
-
-于是 attention 面临本章核心问题：它必须保持**逻辑顺序**，但不要求**物理连续**。
+于是 attention 面临本章核心问题：**必须保持逻辑顺序，但不要求物理连续。**
 
 ## 6.2 操作系统分页类比：哪里像，哪里不像
 
-操作系统虚拟内存提供了很好的第一层直觉：
+操作系统虚拟内存提供了最直接的第一层直觉：
 
 | 操作系统概念 | vLLM 教学类比 |
 |---|---|
@@ -133,105 +134,94 @@ flowchart LR
 | 物理页框 | 物理 KV block |
 | 页内偏移 | token 在 block 内的 offset |
 
+这个类比准确解释了“靠一层间接查表消除外部碎片”，但不能机械照搬。vLLM 并没有依赖硬件 MMU、
+TLB 或缺页异常；所有页的归属由软件层的 Scheduler 与 KV Cache Manager 决定，GPU 上的 attention
+kernel 必须显式把 block table 当成普通 tensor 读出来做地址计算：
+
 ```mermaid
 flowchart LR
-    VA["logical token position"] --> VPN["logical block index"]
-    VPN --> PT["request block table"]
-    PT --> PPN["physical block ID"]
-    VA --> OFF["offset in block"]
+    VA["logical token pos"] --> VPN["logical block i = pos // B_blk"]
+    VA --> OFF["offset off = pos % B_blk"]
+    SCHED["software Scheduler"] -. "assigns IDs" .-> PT["request block table"]
+    VPN --> PT
+    PT --> PPN["physical block b"]
     PPN --> SLOT["physical KV slot"]
     OFF --> SLOT
+    SLOT --> KERN["kernel explicitly loads paged KV"]
 ```
 
-> **读图方法：** 这是“操作系统分页类比：哪里像，哪里不像”的流程图。先从左向右只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 从最左端的逻辑位置 `pos` 出发沿实线向右看：上路算逻辑块号并查 block table 得到物理块号
+> `b`，下路取模得到块内偏移 `off`，两路汇合成最终物理槽位交给 kernel。上方虚线提醒一个关键区别：
+> block table 由软件层的 Scheduler 维护，不存在硬件缺页中断，两个请求也可以显式共享同一个物理 prefix block。
 
-这个类比准确解释了“间接寻址”和“外部碎片不要求搬移序列”，但不能继续机械套用：
-
-- vLLM 没有依赖 CPU/GPU 硬件页表做这次翻译；kernel 显式读取 block table。
-- 没有普通意义上的 TLB、缺页异常和透明换页。
-- Scheduler 和 KV Cache Manager 在软件中决定页的所有权、复用与回收。
-- KV page 的尺寸和布局由模型、backend、cache spec 与设备条件共同约束。
-- prefix sharing 让两个请求的表项可引用同一物理 block，这更像显式共享页。
-
-```mermaid
-flowchart TD
-    S["software Scheduler"] --> O["assign physical block IDs"]
-    O --> T["materialize block table"]
-    T --> K["attention kernel explicitly reads table"]
-    K --> M["load paged KV"]
-    X["No hardware page fault"]:::warn
-    X -.-> K
-    classDef warn fill:#fff4d6,stroke:#9a6700,color:#24292f
-```
-
-> **读图方法：** 阅读“操作系统分页类比：哪里像，哪里不像”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
-
-**设计含义：** “像虚拟内存”只用于建立地址翻译直觉。调试时仍应回到 vLLM 自己的对象、
-tensor shape 和 kernel 参数。
+**设计含义：** “像虚拟内存”只用于建立地址翻译直觉。真正读代码和排错时，必须回到 vLLM 的真实
+tensor shape、stride 和 kernel 参数。
 
 ## 6.3 六种容易混淆的 block
 
-> **本节先看：** 本节要回答：**六种容易混淆的 block**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+源码和日志里到处都是 `block` 一词，但它们分布在不同层次，单位也不一样。阅读代码前先把这六种
+概念拆开，后面看变量名才不会串味。
 
 ### 6.3.1 逻辑 token block
 
-把请求 token 序列按固定 token 数切片。若 block size 为 4：
+把请求的 token 序列按固定 token 数切片。例如 block size 为 4 时：
 
 ```text
-logical block 0 = positions 0,1,2,3
-logical block 1 = positions 4,5,6,7
-logical block 2 = positions 8,9,10,11
+logical block 0 = positions 0, 1, 2, 3
+logical block 1 = positions 4, 5, 6, 7
+logical block 2 = positions 8, 9, 10, 11
 ```
 
-它表达顺序，不表达物理地址。
+它只表达逻辑顺序，不表达物理内存位置。
 
 ### 6.3.2 Scheduler 侧物理 block 元数据
 
-第 05 章的 `KVCacheBlock` 包含 block ID、引用计数、hash 与 free queue 链接。它代表所有权
-和生命周期，不是实际 K/V 数值。
+第 05 章的 `KVCacheBlock` 记录 block ID、引用计数、前缀 hash 和 free queue 链接。它属于控制面，
+代表所有权和生命周期，本身不存任何 K/V 浮点数。
 
-### 6.3.3 KV cache allocation block
+### 6.3.3 KV cache allocation block（manager block）
 
-这是 cache manager 分配的页粒度，一页可同时对应许多层的同一个 block ID。MRV2 的
-`BlockTables.block_sizes`（`vllm/v1/worker/gpu/block_table.py:35`）使用这个 manager
-粒度；它不会在追加 ID 时自动展开 kernel blocks。（旧的 MRV1 持久 `BlockTable` 类随 #63373 一起删除，不再需要对照。）
+这是 KV Cache Manager 统一分配的页粒度，一个 block ID 通常同时对应同一 KV cache group 内多层
+的物理页。GPU Model Runner 的 `BlockTables.block_sizes`（`vllm/v1/worker/gpu/block_table.py`）
+就按这个 manager 粒度保存，追加 block ID 时不会提前展开。
 
 ### 6.3.4 kernel block
 
-attention kernel 读取与计算时所采用的分页粒度。在大多数普通情况下与 allocation block 相同；hybrid blocks
-允许 allocation block 更大，再在表中虚拟拆成多个 kernel block。
+这是具体 attention kernel 读取和计算 KV 时采用的分页粒度。多数情况下与 allocation block 相同；
+当某个 backend 要求更小的分页粒度时，一个较大的 allocation block 可以在 backend 边界虚拟拆成
+多个 kernel block（见 6.5 节）。
 
 ### 6.3.5 block table
 
-二维 tensor 的一行描述一个请求：第 $i$ 项是该请求逻辑 block $i$ 对应的物理 block
-ID。v0.32.0 必须区分持久的 manager block table 与 backend 使用的 kernel block table；
-两者只有在无需转换时才是同一视图。它们都是地址目录，不保存 K/V。
+二维 int32 tensor，每一行对应一个请求：第 $i$ 项记录该请求逻辑 block $i$ 映射到的物理 block ID。
+当前代码把持久的 manager block table 与 backend 实际读取的 kernel block table 严格分开，只有二者
+粒度相同时才是同一张表。它们都是地址目录，不存 K/V 数值。
 
 ### 6.3.6 CUDA thread block
 
-它是 CUDA 的执行组织单位，与 KV page 不是同一概念。两者可能在某个 kernel 中建立映射，
-但名字相同不代表一对一。
+这是 CUDA 的线程执行组织单位，与 KV page 完全不是同一回事。某些 kernel 会让一个 thread block
+去处理一个或多个 KV page，但名字里都带 `block` 并不意味着一对一。
 
 ```mermaid
 flowchart TB
+    META["KVCacheBlock metadata (control plane)"] -->|"owns ID"| AB["allocation / manager block"]
     LT["logical token block"] --> BT["block table entry"]
-    BT --> KB["physical kernel KV block"]
-    AB["allocation block"] -->|"may split"| KB
-    KB --> KV["K/V tensor storage"]
-    TB["CUDA thread block"] -->|"executes work"| KV
-    META["KVCacheBlock metadata"] -->|"owns ID"| AB
+    AB -->|"may split at backend boundary"| KB["physical kernel KV block"]
+    BT --> KB
+    KB --> KV["K/V tensor storage (data plane)"]
+    TB["CUDA thread block (execution unit)"] -->|"executes compute on"| KV
 ```
 
-> **读图方法：** 这张图用于压缩“CUDA thread block”的整体关系。先从上向下找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
-
-阅读日志或变量名时，必须问清三个问题：它的单位是 token、byte 还是执行线程？它属于控制面
-还是数据面？它的 block size 是 manager 粒度还是 kernel 粒度？
+> **读图方法：** 这张图把六种容易混淆的 `block` 分成三条线：左上 `KVCacheBlock` 是控制面所有权，
+> 中间链路是逻辑块经 block table 指向物理 KV 存储，左下 `CUDA thread block` 是 GPU 执行单位。
+> 遇到含 `block` 的变量时，先问三个问题：单位是 token、字节还是线程？在控制面还是数据面？是 manager
+> 粒度还是 kernel 粒度？
 
 ## 6.4 Block Table 的地址公式
 
-先忽略 context parallelism 与需要额外 stride 映射的 packed layout。对请求内位置 $\mathrm{pos}$（从 0 起，单位 token），
-$B_{\mathrm{blk}}$ 必须与所读表的粒度一致：manager 表配 manager block size，转换后的 kernel 表配
-kernel block size。对普通线性页视图：
+先忽略 context parallelism 与 packed layout 里的额外 stride。对请求内逻辑位置 $\mathrm{pos}$
+（从 0 起，单位 token），取与所读 block table 粒度一致的 $B_{\mathrm{blk}}$（manager 表配 manager
+block size，转换后的 kernel 表配 kernel block size），普通线性页视图的寻址公式为：
 
 $$
 i = \left\lfloor \frac{\mathrm{pos}}{B_{\mathrm{blk}}} \right\rfloor
@@ -249,7 +239,7 @@ $$
 \mathrm{slot} = b\,B_{\mathrm{blk}}+\mathrm{off}
 $$
 
-**白话：**一个 token 的位置先回答两个问题：它在第几个逻辑 block，以及在这个 block 里排第几格；
+**白话：** 一个 token 的位置先回答两个问题：它在第几个逻辑 block，以及在这个 block 里排第几格；
 再用 block table 把“逻辑第几块”换成“物理池里的第几块”，物理块的起点加上块内偏移，就是展平后的槽位号。
 
 **其中：**
@@ -261,40 +251,44 @@ $$
 
 **怎么算出来：**
 
-1. 把请求的 token 按每 $B_{\mathrm{blk}}$ 个一组切块：第 0 块装位置 $0\ldots B_{\mathrm{blk}}-1$，第 1 块装
-   $B_{\mathrm{blk}}\ldots 2B_{\mathrm{blk}}-1$，依此类推。所以位置 $\mathrm{pos}$ 落在第 $\lfloor \mathrm{pos}/B_{\mathrm{blk}}\rfloor$ 块（向下取整的整除）。
-2. 前 $i$ 块一共装了 $iB_{\mathrm{blk}}$ 个 token，所以 $\mathrm{pos}$ 在块里排第 $\mathrm{pos}-iB_{\mathrm{blk}}$ 位；
-   这个差正好是 $\mathrm{pos}$ 除以 $B_{\mathrm{blk}}$ 的余数，即 $\mathrm{off}$。
-3. block table 的第 $i$ 项给出该逻辑块住在物理池的第 $b$ 块。
-4. 物理池把所有块首尾相接、每块 $B_{\mathrm{blk}}$ 个槽，所以块 $b$ 的起点是前面 $b$ 个块的总槽数 $bB_{\mathrm{blk}}$；
-   起点加上 $\mathrm{off}$ 得到 $\mathrm{slot}$。
+1. 把请求的 token 按每 $B_{\mathrm{blk}}$ 个一组切块：第 0 块装位置 $0\ldots B_{\mathrm{blk}}-1$，
+   第 1 块装 $B_{\mathrm{blk}}\ldots 2B_{\mathrm{blk}}-1$，依此类推。因此位置 $\mathrm{pos}$ 落在第
+   $\lfloor \mathrm{pos}/B_{\mathrm{blk}}\rfloor$ 块（整除）。
+2. 前 $i$ 块一共装了 $iB_{\mathrm{blk}}$ 个 token，所以 $\mathrm{pos}$ 在块内排第 $\mathrm{pos}-iB_{\mathrm{blk}}$ 位，
+   也就是 $\mathrm{pos}$ 除以 $B_{\mathrm{blk}}$ 的余数 $\mathrm{off}$。
+3. 查 block table 第 $i$ 项得到该逻辑块所在的物理块号 $b$。
+4. 物理池把所有块首尾相接、每块 $B_{\mathrm{blk}}$ 个槽，所以块 $b$ 的起点是 $bB_{\mathrm{blk}}$，
+   加上块内偏移 $\mathrm{off}$ 即得 $\mathrm{slot}$。
 
-代入 $B_{\mathrm{blk}}=4$、表 `[2,5,3]`、$\mathrm{pos}=9$：$i=\lfloor 9/4\rfloor=2$，$\mathrm{off}=9\bmod 4=1$，
-$b=\mathtt{block\_table}[\mathrm{request},2]=3$，$\mathrm{slot}=3\times4+1=13$。单位检查：前面的块数 $b$ 乘以每块的 token 数 $B_{\mathrm{blk}}$（token/块），
-得到 token（槽位）；要得到字节偏移，还要乘每个槽占的字节数，那取决于 cache 布局和 stride，本式不给出。
+代入 $B_{\mathrm{blk}}=4$、表 `[2, 5, 3]`、$\mathrm{pos}=9$：$i=\lfloor 9/4\rfloor=2$，$\mathrm{off}=9\bmod 4=1$，
+$b=\mathtt{block\_table}[\mathrm{request},2]=3$，$\mathrm{slot}=3\times4+1=13$。单位检查：块数 $b$ 乘以每块
+token 数 $B_{\mathrm{blk}}$（token/块），得到 token（槽位）；要算字节偏移还必须乘以每槽字节数并结合
+tensor stride，本式不涉及字节布局。
 
-**核对：**GPU 的 `_compute_slot_mappings_kernel`（`vllm/v1/worker/gpu/block_table.py:402`、`:403`、`:409`）逐行写着
-`block_indices = tl.where(mapping_enabled, local_positions // kv_block_size, 0)`、`block_offsets = local_positions % kv_block_size`、
-`slot_ids = block_numbers * kv_block_size + block_offsets`，其中无 context parallelism 时 `local_positions` 就是 `positions`；
-随书 `slot_for_position()`（`examples/ch06_paged_addressing.py`）实现同一公式，6.4.1 的表由测试固定。
+**核对：** GPU 侧的 `_compute_slot_mappings_kernel`（`vllm/v1/worker/gpu/block_table.py`）直接按这四步计算：
+`block_indices = tl.where(mapping_enabled, local_positions // kv_block_size, 0)`、
+`block_offsets = local_positions % kv_block_size`、`slot_ids = block_numbers * kv_block_size + block_offsets`
+（无 context parallelism 时 `local_positions` 就是 `positions`）。随书 `slot_for_position()`
+（`examples/ch06_paged_addressing.py`）实现同一公式，6.4.1 的手算表由单元测试固定。
 
 ```mermaid
 flowchart LR
-    P["position pos"] --> D["divide by B_blk"]
+    P["position pos"] --> D["divide and mod by B_blk"]
     D --> I["logical block i"]
     D --> O["offset off"]
-    I --> T["b = table[i]"]
-    T --> MUL["b times B_blk"]
+    I --> T["b = table[req, i]"]
+    T --> MUL["b * B_blk"]
     MUL --> ADD["plus off"]
     O --> ADD
     ADD --> SLOT["flat physical slot"]
 ```
 
-> **读图方法：** 这是“Block Table 的地址公式”的流程图。先从左向右只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 从左端的 `pos` 出发分两条线：上路整除并查表换算成物理块起点 `b * B_blk`，下路取模得到块内偏移
+> `off`，最后相加得到一维槽位 `slot`。记住这一张图就掌握了全章最基础的地址翻译。
 
 ### 6.4.1 手算一个非连续例子
 
-设 $B_{\mathrm{blk}}=4$，请求块表为 `[2, 5, 3]`：
+设 $B_{\mathrm{blk}}=4$，请求的物理块表为 `[2, 5, 3]`，把位置 `0..9` 逐一算出来：
 
 | position $\mathrm{pos}$ | logical block $i$ | offset $\mathrm{off}$ | physical block $b$ | slot |
 |---:|---:|---:|---:|---:|
@@ -311,1346 +305,1197 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Q0["logical 0 1 2 3"] -->|"table 0 = 2"| B2["slots 8 9 10 11"]
-    Q1["logical 4 5 6 7"] -->|"table 1 = 5"| B0["slots 20 21 22 23"]
-    Q2["logical 8 9"] -->|"table 2 = 3"| B3["slots 12 13"]
+    Q0["logical 0..3"] -->|"table[0] = 2"| B2["physical slots 8..11"]
+    Q1["logical 4..7"] -->|"table[1] = 5"| B5["physical slots 20..23"]
+    Q2["logical 8..9"] -->|"table[2] = 3"| B3["physical slots 12..13"]
 ```
 
-> **读图方法：** 阅读“手算一个非连续例子”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从左向右建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 按从上到下的逻辑段顺序读取右侧物理槽位：`8..11`、`20..23`、`12..13`。物理编号跳跃且
+> 乱序，但只要按块表顺序访问，attention 看到的逻辑 K/V 依然严格对应位置 `0..9`。
 
-物理读取顺序是 `8,9,10,11,20,21,22,23,12,13`，但 attention 看见的逻辑 K/V 顺序仍是
-位置 `0..9`。随书 `slot_for_position()` 和对应测试固定了这个例子。
+随书 `examples/ch06_paged_addressing.py` 中的 `slot_for_position()` 和 `tests/test_ch06_paged_addressing.py`
+固定了这组结果。
 
 ## 6.5 Allocation Block 与 Kernel Block：在 backend 边界转换
 
-allocation block 与 kernel block 仍可能不同，但 v0.32.0 改变了转换所在层。旧版在
-MRV1 的 `BlockTable.map_to_kernel_blocks()` 或 `BlockTables.append_block_ids()` 中展开 ID；
-v0.32.0 起前者已删除（#63373 又把整个 MRV1 `BlockTable` 类删掉），后者（`:125`）只保留 manager ID。持久表、gather 和 slot mapping 都先使用
-manager 坐标，直到构造 backend metadata 时才由 `AttentionGroup` 转换读取表。
+hybrid 模型或多 backend 场景里，KV Cache Manager 分配的页大小 $B_{\mathrm{mgr}}$ 可能大于某个
+attention kernel 能直接消费的页大小 $B_{\mathrm{ker}}$。在当前实现中，**两套粒度在 backend 边界分开**：
+`BlockTables.append_block_ids()` 只保存原始 manager block ID；持久表、gather 和 `slot_mapping`
+都使用 manager 坐标；直到构造 backend metadata 时，才由 `AttentionGroup` 把读表映射成 kernel block ID。
 
-例如 allocation page 为 32 token，kernel 读取页为 16 token，且物理布局允许连续拆页：
+例如 allocation page 为 32 个 token，某个 backend 的 kernel page 为 16 个 token，且物理布局是
+层内连续的（layer-compact）：
 
 ```text
-持久 manager table: [3, 5]
-backend kernel table: [6, 7, 10, 11]
+持久 manager table (B_mgr = 32): [3, 5]
+backend kernel table (B_ker = 16): [6, 7, 10, 11]
 ```
 
-若 $B_{\mathrm{mgr}}$ 是 allocation（manager）block size、$B_{\mathrm{ker}}$ 是 kernel block size，两者单位均为
-token/block，则每个 manager block 包含 $\kappa$ 个 kernel blocks，要求 $B_{\mathrm{mgr}}\bmod B_{\mathrm{ker}}=0$。
-连续拆页时 manager block ID $i_{\mathrm{mgr}}$ 对应的 kernel block ID 是：
+设 $B_{\mathrm{mgr}}$ 是 manager（allocation）block size、$B_{\mathrm{ker}}$ 是 kernel block size
+（单位均为 token/block），要求 $B_{\mathrm{mgr}}\bmod B_{\mathrm{ker}}=0$。每页拆成 $\kappa$ 份，
+连续拆页时 manager block ID $i_{\mathrm{mgr}}$ 展开后的 kernel block ID 为：
 
 $$
 \kappa=\frac{B_{\mathrm{mgr}}}{B_{\mathrm{ker}}},\qquad
 \mathtt{kernel\_id}=i_{\mathrm{mgr}}\,\kappa+j,\quad j=0,1,\dots,\kappa-1
 $$
 
-**白话：**一页 manager block 被均匀切成 $\kappa$ 份 kernel block；表里每个 manager ID 因此展开成连续的 $\kappa$ 个 kernel ID。
+**白话：** 一页 manager block 被均匀切成 $\kappa$ 份 kernel block；表里每个 manager ID 因此展开成连续的
+$\kappa$ 个 kernel ID。
 
-**其中：**$\kappa$ 是一个 manager block 含有的 kernel block 数（无单位）；$i_{\mathrm{mgr}}$ 是 manager block 的 ID；
-$j$ 是这一页内第几份（从 0 起）；$\mathtt{kernel\_id}$ 是 backend 读表里的 block ID。
+**其中：** $\kappa$ 是一个 manager block 含有的 kernel block 数（无单位）；$i_{\mathrm{mgr}}$ 是 manager
+block 的 ID；$j$ 是页内第几份（从 0 起）；$\mathtt{kernel\_id}$ 是 backend 读表里的 block ID。
 
-**怎么算出来：**把物理池想成按 kernel 粒度重新编号：第 $i_{\mathrm{mgr}}$ 个 manager block 之前有 $i_{\mathrm{mgr}}$ 页，每页贡献 $\kappa$ 个 kernel 页，
-所以它自己的第一份编号是 $i_{\mathrm{mgr}}\kappa$，第 $j$ 份是 $i_{\mathrm{mgr}}\kappa+j$。代入上面的例子：$B_{\mathrm{mgr}}=32$、
-$B_{\mathrm{ker}}=16$，$\kappa=32/16=2$，$32\bmod16=0$ 满足整除；ID 3 展开成 $3\times2+0=6$、$3\times2+1=7$，
-ID 5 展开成 $10$、$11$，合起来就是 `[6, 7, 10, 11]`。
+**怎么算出来：** 把物理池按 kernel 粒度重新编号：第 $i_{\mathrm{mgr}}$ 个 manager block 前面有 $i_{\mathrm{mgr}}$
+页，每页占 $\kappa$ 个 kernel 页，所以它的第 0 份编号是 $i_{\mathrm{mgr}}\kappa$，第 $j$ 份是
+$i_{\mathrm{mgr}}\kappa+j$。代入 $B_{\mathrm{mgr}}=32$、$B_{\mathrm{ker}}=16$：$\kappa=32/16=2$，满足整除；
+ID 3 展开成 `6, 7`，ID 5 展开成 `10, 11`，合起来就是 `[6, 7, 10, 11]`。
 
-**核对：**`AttentionGroup.map_to_kernel_block_table()`（`vllm/v1/worker/utils.py:398`）用 `kernel_block_offsets = torch.arange(spec.block_size // self.kernel_block_size)`（即 $0,1,\dots,\kappa-1$，`:340`）加上 `block_table * (kernel_block_stride or blocks_per_kv_block)`（`:407-410`）；随书 `expand_manager_blocks()`
-与 `tests/test_ch06_paged_addressing.py` 固定了这个例子，不能整除时拒绝。
+**核对：** `AttentionGroup.map_to_kernel_block_table()`（`vllm/v1/worker/utils.py`）用预先准备好的
+`kernel_block_offsets = torch.arange(spec.block_size // self.kernel_block_size)`（即 $0,\dots,\kappa-1$）
+加上 `block_table * (kernel_block_stride or blocks_per_kv_block)` 一次算出整张 kernel 表；
+随书 `expand_manager_blocks()` 与 `tests/test_ch06_paged_addressing.py` 固定了这个例子，不能整除时抛错。
 
 ```mermaid
 flowchart LR
-    M["persistent manager table: 3,5"] --> S["slot mapping uses manager size 32"]
-    M --> G["AttentionGroup maps backend read table"]
-    G --> K["kernel table: 6,7,10,11; size 16"]
+    M["persistent manager table: [3, 5] (B_mgr=32)"] --> S["slot_mapping stays in manager coords"]
+    M --> G["AttentionGroup.map_to_kernel_block_table"]
+    G --> K["kernel read table: [6, 7, 10, 11] (B_ker=16)"]
     K --> B["backend metadata builder"]
 ```
 
-> **读图方法：** 先沿上游持久表分出两条路：写入地址仍按 manager 粒度生成，读取表在
-> backend 边界才展开。不要把右边的 kernel table 回写成左边的持久表。
+> **读图方法：** 从左侧持久表分出两条路径：上路用于本轮写入的 `slot_mapping` 保持 manager 粒度不变，
+> 下路只读表在 `AttentionGroup` 边界展开后再交给 backend builder。右边的 kernel 表存放在 `AttentionGroup`
+> 自有的持久缓冲 `kernel_block_table` 中，不会回写覆盖左边的持久 manager 表。
 
-**源码事实：** `AttentionGroup.create_metadata_builders()` 解析 kernel size 并分配每个
-ubatch 的持久输出表；`build_metadata()` 经 `_with_kernel_block_table()` 调用
-`map_to_kernel_block_table()`（`vllm/v1/worker/utils.py:398`），再进入具体 builder。MRV2 通过
-`build_attn_metadata()`（`vllm/v1/worker/gpu/attn_utils.py:503`）进入同一 `AttentionGroup` 包装；
-CPU runner 另有一份同构的 `build_attn_metadata()`（`vllm/v1/worker/cpu/attn_utils.py:246`），同样经 `AttentionGroup.build_metadata()` 转换读表。
+**源码事实：** `AttentionGroup.create_metadata_builders()` 解析该 group 的 `kernel_block_size`，
+并在需要拆页时为每个 ubatch（micro-batch，把单个 step 切分出的微批次，便于重叠计算与通信）分配持久输出缓冲
+`kernel_block_table`（供 CUDA Graph 捕获固定地址）；`build_metadata()` 与
+`build_metadata_for_cudagraph_capture()` 都先经 `_with_kernel_block_table()` 调用
+`map_to_kernel_block_table()`，再进入具体 builder。GPU runner（`vllm/v1/worker/gpu/attn_utils.py`）
+与 CPU runner（`vllm/v1/worker/cpu/attn_utils.py`）的 `build_attn_metadata()` 都通过这一套 `AttentionGroup`
+接口完成转换。
 
-[源码] `vllm/v1/worker/utils.py` - `AttentionGroup.create_metadata_builders`、
-`build_metadata`、`_with_kernel_block_table`、`map_to_kernel_block_table`
+[源码] `vllm/v1/worker/utils.py` - `AttentionGroup.create_metadata_builders`、`build_metadata`、`_with_kernel_block_table`、`map_to_kernel_block_table`
 
 [源码] `vllm/v1/worker/gpu/attn_utils.py` - `build_attn_metadata`
 
 [源码] `vllm/v1/worker/cpu/attn_utils.py` - `build_attn_metadata`
 
-### 6.5.1 Packed layout 不能总用连续拆页的换算式
+### 6.5.1 Packed layout 为什么不能直接套连续拆页
 
-当多个层的 page 交错存储时，同一层相邻 manager blocks 之间还夹着其他层的数据。
-`map_kv_cache_to_kernel_blocks()` 会按真实 stride 建立 kernel view，并设置
-`kernel_block_stride`。此时转换式为：
+如果 KV cache 采用多层的 page 交错存储的 packed layout，同一层相邻两个 manager block 之间还夹着
+其他层的数据。此时 `AttentionGroup.map_kv_cache_to_kernel_blocks()` 会通过 `as_strided` 按真实步距
+建立 kernel view，并记录 `kernel_block_stride`。换算式变成：
 
 $$
 \mathtt{kernel\_id}=i_{\mathrm{mgr}}\cdot(\mathtt{kernel\_block\_stride}\ \mathrm{or}\ \kappa)+j
 $$
 
-**白话：**还是“第几页乘每页占的编号数，再加页内第几份”，只是每页占的编号数不再等于 $\kappa$，
-而是实际量出来的 stride；stride 为 0 时才退回 $\kappa$。
+**白话：** 还是“块号乘每块跨过的 kernel 编号数，再加块内第几份”，只是跨度不再等于 $\kappa$，
+而是把夹在中间的其他层也算进去的 `kernel_block_stride`；步距为 0 时才退回 $\kappa$。
 
-**其中：**$\kappa$ 只表示一页拆几份；`kernel_block_stride` 表示两个 manager page 起点之间相隔
-多少 kernel-page 单位，不一定相等（`or` 与源码 `self.kernel_block_stride or blocks_per_kv_block` 一致，
-即 stride 为 0 时取 $\kappa$）。
+**其中：** $\kappa$ 表示本层一页拆成几份；`kernel_block_stride` 表示两个相邻 manager page 起点之间相隔
+多少个 kernel-page 单位（与源码 `self.kernel_block_stride or blocks_per_kv_block` 一致）。
 
-**怎么算出来：**源码在绑定 packed cache 时用 `kernel_block_stride = kv_cache.stride(0) // page_stride`
-（`vllm/v1/worker/utils.py:476`）：相邻 manager page 起点的距离，除以一个 kernel page 的距离。
-这个商里既包含本层的 $\kappa$ 份，也包含夹在中间的其他层的页。例如取教学用数字 $\kappa=2$、`kernel_block_stride` 为 5（不是某个真实模型的取值），
-ID 3 展开成 $3\times5+0=15$、$3\times5+1=16$，即 `[15,16]`，而不是连续拆页的 $3\times2+0=6$、$3\times2+1=7$ 即 `[6,7]`；
-ID 4 的起点是 $4\times5=20$，中间的 17、18、19 是其他层的页，本层永远不会读到。
+**怎么算出来：** 源码绑定 packed cache 时计算 `kernel_block_stride = kv_cache.stride(0) // page_stride`
+（`vllm/v1/worker/utils.py` - `AttentionGroup.map_kv_cache_to_kernel_blocks`）：相邻 manager block 起点之距
+除以单个 kernel page 的跨度。例如取教学数字 $\kappa=2$、`kernel_block_stride = 5`：ID 3 展开成
+$3\times 5+0=15$、$3\times 5+1=16$，即 `[15, 16]`；下一个 ID 4 从 $4\times 5=20$ 开始，中间的 17、18、19
+属于其他层，本层不会访问。
 
 ```mermaid
 flowchart LR
-    M["manager block ID 3 (B_mgr=32, B_ker=16, kappa=2)"] --> Q{"cache 是 packed layout?"}
-    Q -->|"否: kernel_block_stride = 0, 取 kappa = 2"| C["kernel_id = 3*2 + j: 6, 7"]
-    Q -->|"是: kernel_block_stride = 5"| P["kernel_id = 3*5 + j: 15, 16"]
-    C --> CN["下一个 manager block 4 展开为 8, 9, 紧接在 7 后面"]
-    P --> PN["下一个 manager block 4 从 4*5 = 20 开始, 17 18 19 属于其他层"]
+    M["manager block ID 3 (B_mgr=32, B_ker=16, kappa=2)"] --> Q{"packed layout with inter-layer gap?"}
+    Q -->|"no: kernel_block_stride = 0 (use kappa = 2)"| C["kernel_id = 3*2 + j -> [6, 7]"]
+    Q -->|"yes: kernel_block_stride = 5"| P["kernel_id = 3*5 + j -> [15, 16]"]
+    C --> CN["manager block 4 -> [8, 9], adjacent to 7"]
+    P --> PN["manager block 4 -> [20, 21]; 17..19 belong to other layers"]
 ```
 
-> **读图方法：** 先看菱形：它问的是 cache 是否被绑定成 packed view；左边分支是连续拆页，右边分支多出 stride 间隔。读完两条分支后比较最下面两个框：同一个 manager ID 3，在两种布局里得到的 kernel ID 不同，而且右边相邻 manager block 之间有别的层的页。
+> **读图方法：** 先看中间菱形：决定用 $\kappa$ 还是 `kernel_block_stride` 的关键，是相邻 manager block
+> 之间是否夹着其他层的页。对比右侧两条分支的终点：同一个 manager ID 3，连续布局下相邻块紧挨着，
+> packed 布局下相邻块之间会跳过其他层的编号。
 
-**核对：**`map_to_kernel_block_table()` 的 `alpha=self.kernel_block_stride or blocks_per_kv_block`（`vllm/v1/worker/utils.py:410`）；
-随书 `expand_manager_blocks(..., kernel_block_stride=5)` 与 `tests/test_ch06_paged_addressing.py` 固定了 `[15,16]`。
+**核对：** `AttentionGroup.map_to_kernel_block_table()` 使用 `alpha=self.kernel_block_stride or blocks_per_kv_block`；
+随书 `expand_manager_blocks([3], 32, 16, kernel_block_stride=5)` 与 `tests/test_ch06_paged_addressing.py` 固定了 `[15, 16]`。
 
-写地址也要跟着换算：设置了 `maps_slot_mapping` 的 group（例如 DFlash drafter，`vllm/v1/worker/gpu/spec_decode/dflash/speculator.py:40`），
-`AttentionGroup.map_to_kernel_slot_mapping()`（`vllm/v1/worker/utils.py:415`，注释写作
-“offset `t` of block `b` moves to `b * kernel_block_stride * kernel_block_size + t`”）把 manager 坐标的 slot 改写成 kernel 坐标：
+直觉上，普通线性 `slot_mapping = block_id * block_size + offset` 假定本层的物理块首尾紧挨着排布；一旦多层交错存放、本层相邻块之间夹进了其他层的数据，按线性槽位直接写入就会串进别的层。**源码限制：** 正因如此，不是任何 packed cache 都能免费拆分。`AttentionGroup.map_kv_cache_to_kernel_blocks()` 会显式检查：
+凡是依赖 manager-block `slot_mapping` 写入的普通逐 token cache（`spec.tokens_per_state <= 1 and spec.uses_slot_mapping`），
+或者不满足 `kv_cache.stride(0) % page_stride == 0` 等对齐条件时，都会直接抛出 `ValueError`，提示降低
+`--block-size` 或把 `VLLM_KV_CACHE_LAYOUT` 切换为层内紧凑布局（如 `LBNHC`）；只有不走 manager-block
+slot mapping 的自寻址或压缩缓存（按 block table 写入）才允许构造带 `kernel_block_stride` 的 packed view。
+同时 `prepare_kernel_block_sizes()` 对 block-outermost 打包的 tensor（`t.block_stride > t.layer_stride`）
+也不会做 group-wide 拆分。
 
-$$
-\mathtt{kernel\_slot}=\mathrm{slot}+\left\lfloor \frac{\mathrm{slot}}{B_{\mathrm{mgr}}}\right\rfloor
-\bigl(\mathtt{kernel\_block\_stride}\cdot B_{\mathrm{ker}}-B_{\mathrm{mgr}}\bigr)
-$$
-
-**白话：**同一个 token 的槽位，在 packed 视图里比 manager 坐标多出“前面每个 manager block 多占的那段间隔”。
-
-**其中：**$\mathtt{kernel\_slot}$ 是本书为说明起见起的记号（源码里没有同名变量，它对应 `map_to_kernel_slot_mapping()` 的返回值），表示 kernel 坐标下的槽位，其余符号同上；$\lfloor \mathrm{slot}/B_{\mathrm{mgr}}\rfloor$ 就是该 token 所在的 manager 块号 $b$。
-
-**怎么算出来：**manager 坐标里 $\mathrm{slot}=b\,B_{\mathrm{mgr}}+\mathrm{off}$（$\mathrm{off}$ 为块内偏移），$\lfloor \mathrm{slot}/B_{\mathrm{mgr}}\rfloor=b$。
-kernel 坐标里块 $b$ 的起点是 $b\cdot\mathtt{kernel\_block\_stride}\cdot B_{\mathrm{ker}}$，所以新槽位是 $b\cdot\mathtt{kernel\_block\_stride}\cdot B_{\mathrm{ker}}+\mathrm{off}$，
-与旧槽位相差 $b\,(\mathtt{kernel\_block\_stride}\cdot B_{\mathrm{ker}}-B_{\mathrm{mgr}})$，这正是源码里的 `shift`（`:429`，
-`slot_mapping < 0` 的 padding 槽位保持不变）。代入 $B_{\mathrm{mgr}}=32$、$B_{\mathrm{ker}}=16$、`kernel_block_stride` 为 5（同样是教学用数字）、
-$b=3$、$\mathrm{off}=20$：$\mathrm{slot}=3\times32+20=116$，$\mathtt{shift}=5\times16-32=48$，$\mathtt{kernel\_slot}=116+3\times48=260$；
-另一头验证：偏移 20 落在第 $\lfloor 20/16\rfloor=1$ 份，kernel ID 为 $3\times5+1=16$，页内偏移 $20\bmod16=4$，$16\times16+4=260$，一致。
-
-**核对：**`AttentionGroup.map_to_kernel_slot_mapping()`（`vllm/v1/worker/utils.py:415`）在 `:429` 写 `shift = self.kernel_block_stride * self.kernel_block_size - block_size`，
-对应上式的 $\mathtt{kernel\_block\_stride}\cdot B_{\mathrm{ker}}-B_{\mathrm{mgr}}$（`block_size` 取的是 `self.kv_cache_spec.block_size`，即 manager 粒度）；`kernel_block_stride` 为 0 或没有 kernel slot buffer 时原样返回；
-`:60` 的 `_kernel_slots_kernel` 是 CUDA 上同一计算的单次 launch 版本。
-
-源码会校验可表达的 cache view，不兼容的 token/state 布局会抛错并提示降低 block size
-或选择 layer-compact layout。`prepare_kernel_block_sizes()` 也不会对 block-outer
-packing 无条件做 group-wide 拆分。因此 backend 接受某个除数，并不等于任意物理布局
-都能免费转换。
-
-[源码] `vllm/v1/worker/utils.py` - `AttentionGroup.map_kv_cache_to_kernel_blocks`、
-`map_kv_caches_to_kernel_blocks`、`prepare_kernel_block_sizes`、`select_common_block_size`
+[源码] `vllm/v1/worker/utils.py` - `AttentionGroup.map_kv_cache_to_kernel_blocks`、`map_kv_caches_to_kernel_blocks`、`prepare_kernel_block_sizes`、`select_common_block_size`
 
 ### 6.5.2 写地址与读地址如何保持一致
 
-普通连续拆页下，$B_{\mathrm{mgr}}=32$、$B_{\mathrm{ker}}=16$、manager ID 3 内偏移 20，写 slot 是
-$3\times32+20=116$；kernel 表对应 ID 7（偏移 20 在第 1 份，$3\times2+1=7$）、页内偏移 $20\bmod16=4$，读 slot 是 $7\times16+4=116$。
-这证明该教学布局两套坐标可指向同一位置，不代表 packed layout 的每个地址都能用
-同一个扁平公式比较；packed 时要先按上一小节的 `kernel_slot` 换算（同一个 token 变成 260），还必须核对 tensor view 的 stride。
+在允许拆分的层内连续布局下（`kernel_block_stride == 0`），两套坐标天然指向同一个物理 token 槽位。
+仍以 $B_{\mathrm{mgr}}=32$、$B_{\mathrm{ker}}=16$ 为例，取 manager block ID 3 内偏移 20：
 
-这不是把物理 allocation 变成多个独立所有权对象。Scheduler 始终管理 manager block；
-attention group 为具体 backend 提供适配后的表与 cache view。
-`test_block_tables_apply_staged_writes_fuses_kv_groups` 在 v0.32.0 直接期待 group 的
-`[10,11]`，不再期待持久表中出现 `[20,21,22,23]`。
+- **写路径（manager 坐标）：** $\mathrm{slot} = 3 \times 32 + 20 = 116$；
+- **读路径（kernel 坐标）：** 偏移 20 落在第 $\lfloor 20/16\rfloor = 1$ 份，kernel block ID 为
+  $3 \times 2 + 1 = 7$，页内偏移 $20 \bmod 16 = 4$，槽位为 $7 \times 16 + 4 = 116$。
+
+两者完全重合。还要记住：**拆页并没有把物理分配拆成多个独立所有权对象**——Scheduler 始终只管理
+manager block；`AttentionGroup` 只在 backend 边界提供适配后的读表与 cache view。上游测试
+`test_block_tables_apply_staged_writes_fuses_kv_groups` 直接断言持久表中保存的是原始 manager ID
+`[10, 11]`，不会被提前展开。
 
 [测试] `tests/v1/worker/test_gpu_block_table.py` - `test_block_tables_apply_staged_writes_fuses_kv_groups`
 
 ## 6.6 Block Table 怎样从 Scheduler 到达 GPU
 
-> **本节先看：** 本节要回答：**Block Table 怎样从 Scheduler 到达 GPU**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+Scheduler 在 CPU 上决定分配哪些 block，而 attention kernel 在 GPU 上运行。本节追踪这些 block ID
+如何增量同步到设备上的持久表，并在每个 step 被整理成本轮 forward 需要的 batch 视图。
 
 ### 6.6.1 SchedulerOutput 携带增量 block ID
 
-第 04、05 章已经看到，Scheduler 在分配成功后把每个请求新得到的 block ID 放入输出。Model
-Runner 维护 request index 与持久 manager block table，将新增 ID 原样追加或覆盖到对应行；
-后续需要的 kernel-table 映射见 6.5 节。
+第 04、05 章已经看到，Scheduler 只把每个请求新分配的 block ID 放进 `SchedulerOutput`。
+Model Runner 维护每个活跃请求的持久状态行，通过 `BlockTables.append_block_ids()` 把新增 ID 暂存为
+待提交写入（staged write），再一次性提交到设备上的持久 block table。
 
 ```mermaid
 sequenceDiagram
-    participant S as Scheduler
-    participant O as EngineCore / Executor / Worker
+    participant S as Scheduler (CPU)
+    participant E as EngineCore / Worker
     participant R as Model Runner
-    participant T as Persistent Block Tables
-    S-->>O: SchedulerOutput: request plus block IDs
-    O->>R: execute step
-    R->>T: append or overwrite request row
-    R->>T: apply staged writes
+    participant T as Persistent BlockTables (GPU)
+    S-->>E: SchedulerOutput (incremental block IDs)
+    E->>R: execute_model(scheduler_output)
+    R->>T: append_block_ids (stage row diffs on CPU)
+    R->>T: apply_staged_writes (flush to GPU via Triton)
 ```
 
-> **读图方法：** 这是“SchedulerOutput 携带增量 block ID”的时序图。先从左到右确认参与者分别负责什么，再从上到下追踪消息；第一遍只看正常路径，第二遍再看返回、异步消息和失败分支。
+> **读图方法：** 从上向下看一次 step 的前半段：Scheduler 只传增量 ID，Model Runner 先在 CPU 侧用
+> `StagedWriteTensor` 攒下本步所有修改，再在 `apply_staged_writes()` 时用一次 kernel 提交到 GPU 持久表，
+> 避免每个请求、每个 group 零散地发起多次小拷贝。
 
-MRV2 的 `StagedWriteTensor` 允许先记录写入，再一次提交；多个 KV cache group 时可使用 fused
-writer，减少逐 group 写表的调度开销。
+### 6.6.2 暂存提交、UVA 缓冲与按本轮顺序 gather
 
-### 6.6.2 从状态行 gather 成本轮批次行
+把暂存修改刷到 GPU 持久表时，`BlockTables.apply_staged_writes()`（`vllm/v1/worker/gpu/block_table.py`）
+按 KV cache group 数量走两条路径：
 
-持久表按 request state index 存储，但本轮 batch 的请求顺序可能变化。`idx_mapping` 说明
-batch row 对应哪个持久 request row，`gather_block_tables()` 将所需行收集到模型 forward 使用
-的持久输出 tensor，并把 padding row 清零；v0.33.0 起它还会清掉上一批更大 batch 留在共享缓冲里的
-旧行（见 6.6.3），并对滑窗 group 把窗口之外的表项换成 null block（见 6.6.4）。
+- **单 group：** 直接调用 `StagedWriteTensor.apply_write()`；
+- **多 group：** 调用 `FusedStagedWriter.apply()`，把所有 group 的写入合并成一次 `_apply_write_kernel`
+  launch，减少逐组调度的开销。
+
+这两条路径在传输机制上保持一致（`vllm/v1/worker/gpu/buffer_utils.py`）：写入元数据（行号 `indices`、
+起始列 `starts`、累计长度 `cu_lens`，多组时再加 `group_ids`）经 `UvaBufferPool.copy_to_uva()` 写入轮转
+缓冲，而所有待写入的 block ID 内容经 `UvaBufferPool.copy_chunks_to_uva()` 拼接进轮转缓冲，随后 Triton
+kernel 直接读取这些缓冲并写进目标 GPU block table。
+
+这里有一个容易踩坑的命名细节：**看到 `.uva()` 不要想当然认为一定是零拷贝。** `UvaBufferPool` 在
+`is_uva_available()` 为真时使用 `UvaBuffer`（pinned host memory + 设备视图），但当平台不支持 UVA
+（例如 NVIDIA Confidential Computing 等场景）时会自动回退到 `NonUvaBuffer`，它的 `uva(n)` 实际执行
+显式异步 H2D 拷贝（`self._uva[:n].copy_(self.cpu[:n], non_blocking=True)`）。另外，对显式指定
+`uva_instead_of_gpu=True` 且平台支持 UVA 的冷 tensor，`StagedWriteTensor.gpu` 本身也可以驻留在
+`UvaBuffer` 中以节省显存。
+
+[源码] `vllm/v1/worker/gpu/buffer_utils.py` - `UvaBuffer`、`NonUvaBuffer`、`UvaBufferPool`、`StagedWriteTensor.apply_write`、`FusedStagedWriter.apply`
+
+持久表更新完毕后，还不能直接交给模型 forward：持久表按 request 的固定状态槽位（`req_state_idx`）
+存放，而本轮 batch 的请求顺序可能重新排列，也可能带有 CUDA Graph padding 行。因此 Model Runner 调用
+`BlockTables.gather_block_tables()`，按 `idx_mapping` 把本轮需要的行收集到持久输出缓冲
+`input_block_tables`，把 padding 行与上一批遗留的脏行清零（见 6.6.3），并在滑窗 group 上把窗口之外
+的表项替换为 null block（见 6.6.4）：
 
 ```mermaid
 flowchart LR
-    S0["state row 0: request C"]
-    S1["state row 1: request A"]
-    S2["state row 2: request B"]
-    MAP["idx mapping: 2,0"]
-    B0["batch row 0: request B"]
-    B1["batch row 1: request C"]
-    PAD["padded row: zeros"]
+    S0["state row 0: req C"]
+    S1["state row 1: req A"]
+    S2["state row 2: req B"]
+    MAP["idx_mapping = [2, 0]"]
+    B0["batch row 0: req B"]
+    B1["batch row 1: req C"]
+    PAD["padded row 2: zeros"]
     S2 --> MAP --> B0
     S0 --> MAP --> B1
     MAP --> PAD
 ```
 
-> **读图方法：** 这张图用于压缩“从状态行 gather 成本轮批次行”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
-
-MRV2 的
-单 cache group 路径调用 `StagedWriteTensor.apply_write()`，把写入内容通过 H2D 复制到设备，让 GPU 通过 UVA
-访问映射后的主机端索引、起点与长度，再更新 GPU block table，最后按本轮请求顺序 gather。
-这段描述对应支持 UVA 且 block table 驻留 GPU 的常规分支。v0.31.0 的
-`UvaBufferPool` 在 UVA 不可用时选择 `NonUvaBuffer`：`uva(n)` 实际执行 CPU→device copy；
-不能从方法名断言零拷贝。对显式采用 `uva_instead_of_gpu` 的冷 tensor，
-`StagedWriteTensor` 还可通过 `write_contents.copy_to_uva` 读取内容，内容不总是单独 H2D。
-UVA 不是所有数据都免拷贝的保证；须同时检查平台能力和 tensor 驻留分支。
-
-[源码] `vllm/v1/worker/gpu/buffer_utils.py` - `NonUvaBuffer`、`UvaBufferPool`、
-`StagedWriteTensor.__init__`、`apply_write`
-
-多 cache group 时，`BlockTables.apply_staged_writes()` 改用 `FusedStagedWriter.apply()`，
-汇总各组写入并用一个 kernel 应用。该分支同样区分 H2D 内容与 UVA 元数据，不能把它
-画成每组都独立调用一次 `apply_write()`。
-
-[源码] `vllm/v1/worker/gpu/buffer_utils.py` - `StagedWriteTensor.apply_write`、`FusedStagedWriter.apply`
-
-> **已在本书基线中、未在正文展开的变化：** 以下提交都是本书基线 `05caae03` 的祖先（且都不在 v0.33.0 `4ba787ec` 中）；本章正文对它们尚未展开，仍按 v0.33.0 时代的写法叙述（Model Runner V1 删除除外）。条目里 `@` 后的短 SHA 是各提交当时的版本，行号不是 `05caae03` 上的行号。区间为 vLLM main 2026-10-25～10-27（UTC，`a7407ab44..ed1a73079`，不含起点）。
-> - [78e2f7960](https://github.com/vllm-project/vllm/commit/78e2f796019384b07c9f9b6d8a371e3ea958b33a)（[#63633](https://github.com/vllm-project/vllm/pull/63633)）：main 删除了写入内容的 `async_tensor_h2d` 分支。`StagedWriteTensor.apply_write` 与 `FusedStagedWriter.apply` 都用 `UvaBufferPool.copy_chunks_to_uva` 把暂存内容拼入轮转 UVA 缓冲，kernel 经 UVA 读取；上文“写入内容通过 H2D 复制到设备”“内容不总是单独 H2D”在 main 上应改为“内容与元数据都经 UVA 缓冲（无 UVA 时由 `NonUvaBuffer` 拷贝）”。
+> **读图方法：** 左侧是按状态槽位固定存放的持久表，右侧是按本轮 batch 顺序收集出的 `input_block_tables`。
+> `idx_mapping = [2, 0]` 表示本轮第 0 行取状态槽 2（req B）、第 1 行取状态槽 0（req C），多出的
+> padding 行全部置 0。
 
 [源码] `vllm/v1/worker/gpu/block_table.py` - `BlockTables.apply_staged_writes`、`gather_block_tables`
 
-**CPU runner 里的对应实现。**以上都是 GPU runner（`vllm/v1/worker/gpu/`）的路径。`vllm/v1/worker/cpu/` 下另有一份 `CPUBlockTables`（`block_table.py:9`），
-同样提供 `gather_block_tables()`（`:90`）、`get_dummy_block_tables()`（`:145`）和 `compute_slot_mappings()`（`:156`）：
-gather 与 slot mapping 分别交给 C++ 算子 `ops.gather_block_table_cpu`、`ops.compute_slot_mapping_cpu`，不经过 Triton，调用处也没有 context parallelism 参数；
-旧行清零（`_num_dirty_rows`，`:61`）和滑窗 null block（`:130-142`）的规则与 GPU 一致（见 6.6.3、6.6.4）。因此 gather、dummy 清零、null block、slot mapping 这几条地址规则在两种 runner 上语义相同，差别只在执行方式。
+**CPU runner 的同构实现：** `vllm/v1/worker/cpu/block_table.py` 中的 `CPUBlockTables` 提供相同语义的
+`gather_block_tables()`、`get_dummy_block_tables()` 和 `compute_slot_mappings()`，底层改调 C++ 算子
+`ops.gather_block_table_cpu` 与 `ops.compute_slot_mapping_cpu`（不经 Triton，也不含 context parallelism
+分支）；旧行清零（`_num_dirty_rows`）和滑窗 null block 的规则与 GPU 版完全一致。
 
 [源码] `vllm/v1/worker/cpu/block_table.py` - `CPUBlockTables.gather_block_tables`、`get_dummy_block_tables`、`compute_slot_mappings`
 
-### 6.6.3 为什么 dummy 行必须清零
+### 6.6.3 为什么 dummy 行和共享缓冲的旧行必须清零
 
-CUDA Graph 希望 replay 使用同一批持久 tensor 地址，因此 dummy run 不能随意新建表。当前
-MRV2 直接把持久 input block table 的 dummy 行清零，使其指向保留的 null block；slot
-mapping 则填充 `PAD_SLOT_ID=-1`。
+CUDA Graph replay 要求每次执行都读取同一批固定内存地址的持久 tensor，因此 dummy run 不能临时新建
+`block_table`。`BlockTables.get_dummy_block_tables()` 直接原地清零持久 `input_block_tables`，让
+dummy 行全部指向保留的 null block（ID 0）；`get_dummy_slot_mappings()` 则把整张 `slot_mappings`
+填成 `PAD_SLOT_ID = -1`。
 
 ```mermaid
 flowchart TD
-    OLD["persistent tensor still contains old row"] --> RISK["dummy run could dereference stale block ID"]
-    ZERO["zero dummy block-table rows"] --> NULL["route state access to null block"]
-    PAD["fill dummy slot mapping with -1"] --> SKIP["KV token writes are skipped"]
-    RISK --> CORR["possible write into reallocated block"]
+    OLD["shared persistent buffer holds previous larger batch"] --> RISK["stale block ID may now belong to another request"]
+    ZERO["zero padded / dummy / dirty rows up to max(rows, _num_dirty_rows)"] --> NULL["state reads/writes safely hit null block 0"]
+    PAD["fill dummy / invalid slots with PAD_SLOT_ID = -1"] --> SKIP["KV token writes are skipped"]
+    RISK -. "prevented by both" .-> ZERO
+    RISK -. "prevented by both" .-> PAD
 ```
 
-> **读图方法：** 这是“为什么 dummy 行必须清零”的流程图。先从上向下只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 顶部的风险来自“共享持久缓冲跨 step 复用”。两条实线分支展示了互补的双重保护：
+> 左路清零 block table 行（含 `_num_dirty_rows` 覆盖的旧行），右路把无效 token 的 slot 设为 `-1`；
+> 不能只靠其中一条代替另一条。
 
-上游测试专门检查返回的 dummy table 与真实 forward table 拥有相同 `data_ptr()`，同时内容被
-清零。v0.31.0 又在 slot-mapping kernel 中检查 `idx_mapping >= 0`：dummy/padding request
-不读取负数索引对应的 block-table 行，其所有 token 直接得到 PAD。清零 table 与屏蔽 slot
-write 是互补保护，不能以“table 已清零”替代有效 request 检查。
+**源码事实：**
 
-[源码] `vllm/v1/worker/gpu/block_table.py` - `_compute_slot_mappings_kernel`
+- **保护一（脏行清零）：** `BlockTables` 维护 `_num_dirty_rows`。假如上一步有 8 个请求、本步或 dummy
+  run 只有 3 个，共享缓冲第 3～7 行仍留着上一轮的旧 block ID（对应物理块可能已释放并分给别的请求）。
+  `get_dummy_block_tables()` 和使用默认共享缓冲的 `gather_block_tables()` 都会把清零范围扩大到
+  `max(num_rows, _num_dirty_rows)`，再把 `_num_dirty_rows` 更新为本步有效请求数（调用方传入外部 `out`
+  缓冲时则不修改共享行）；`clear_input_block_tables()` 负责整体清零并重置计数。
+- **保护二（无效请求屏蔽）：** `_compute_slot_mappings_kernel` 会检查 `is_real_req = req_state_idx >= 0`：
+  当 `idx_mapping == -1`（dummy 或 CUDA Graph padding 请求）时，kernel 绝不读取负数行，直接输出
+  `PAD_SLOT_ID`。
 
-**共享缓冲里的“旧行”也要清。** 持久 input block table 是所有 step 共用的：上一步若有 8 个请求、
-这一步只有 3 个，第 3～7 行仍留着上一步真实的 block ID。那些 block 可能已经释放并分给别的请求，
-如果后面的 dummy run 或 profiling 把这些行当成有效行，写入就会落进别人的块。v0.33.0 为此给
-`BlockTables` 记录 `_num_dirty_rows`（`vllm/v1/worker/gpu/block_table.py:88`）：
-`get_dummy_block_tables()` 清零 `max(num_reqs, _num_dirty_rows)` 行（`:222`；上一步 8 个请求、这次 dummy run 只要 3 行时，$\max(3,8)=8$，第 3～7 行也被清零），
-`gather_block_tables()` 在使用共享输出时同样把行数扩成 `max(num_reqs_padded, _num_dirty_rows)`
-（`:191`），之后把 `_num_dirty_rows` 更新为本步有效请求数。调用方自己提供 `out` 时不碰共享行。
-对应的上游修复是 [61bb59087](https://github.com/vllm-project/vllm/commit/61bb59087)
-（[#61174](https://github.com/vllm-project/vllm/pull/61174)），测试为
-`test_shared_block_tables_clear_rows_from_larger_batch` 与
-`test_external_block_table_output_preserves_shared_rows`。
+上游测试 `test_get_dummy_block_tables_returns_zeroed_rows`、`test_shared_block_tables_clear_rows_from_larger_batch`、
+`test_external_block_table_output_preserves_shared_rows` 与 `test_clear_input_block_tables_drops_stale_entries`
+分别固定了地址稳定性和脏行清零契约。
 
-[源码] `vllm/v1/worker/gpu/block_table.py` - `BlockTables.get_dummy_block_tables`、`gather_block_tables`
+[源码] `vllm/v1/worker/gpu/block_table.py` - `BlockTables.get_dummy_block_tables`、`gather_block_tables`、`clear_input_block_tables`、`_compute_slot_mappings_kernel`
 
 ### 6.6.4 滑窗组：窗口之外的表项在 gather 时换成 null block
 
-滑动窗口层只会读最近一段 token 的 KV，窗口之外的 block 随时可能被滑窗管理器释放并重新分配。
-但 attention kernel 按固定大小的 KV tile 读取，一个 tile 可能跨过窗口起点，把窗口外的块也加载进来；
-mask 只能在算分数时屏蔽它们，若那块内存里恰好是 NaN，NaN 仍会传进输出（这是源码 docstring 描述的风险）。
-所以 v0.33.0 在 gather 时就把这些表项改成 null block（ID 0），让 kernel 读到的永远是合法内存。
-主 forward 路径传入 `num_computed_tokens=self.req_states.num_computed_tokens.gpu`
-（`vllm/v1/worker/gpu/model_runner.py:1672`）；没有传入、没有滑窗 group，或 context parallelism
-大于 1 时，`sliding_window_reach` 为 0，kernel 不做这一步。
+滑动窗口注意力只看最近一段历史，窗口之外的物理 block 随时可能被滑窗管理器释放并重新分配。然而 GPU
+attention kernel 通常按固定大小的 KV tile 加载数据，一个跨过窗口左边界的 tile 会顺手把窗口外的块也
+读进寄存器；虽然 mask 会在打分后屏蔽它们，但如果那块被复用的内存里恰好出现 NaN，NaN 乘以 0 仍是
+NaN，会污染输出。
 
-要换成 null block 的表项个数是：
+为此，`gather_block_tables()` 在主 forward 路径会接收 `num_computed_tokens`（GPU 侧来自
+`self.req_states.num_computed_tokens.gpu`），把滑窗组里**整块都在窗口左沿之外**的表项替换成 null block
+（ID 0），确保 kernel 跨边界加载时只读合法内存。没有滑窗组或 `cp_size > 1` 时 `sliding_window_reach` 置 0；
+调用方未传 `num_computed_tokens` 时则将 `MASK_SLIDING_WINDOW` 置 `False` 跳过这一步。
+
+每行开头要置为 null block 的表项个数为：
 
 $$
 n_{\mathrm{null}}=\left\lfloor \frac{\max(\mathrm{pos}_0-N_{\mathrm{ret}},\,0)}{B_{\mathrm{blk}}} \right\rfloor
 $$
 
-**白话：**先算出窗口起点 $\mathrm{pos}_0-N_{\mathrm{ret}}$（无额外保留时就是本步第一个 query 能看到的最早 token 位置），再数这个位置之前有多少个**完整**的
-block；这些块整块都在窗口之外，可以安全换掉。跨在窗口边界上的那个块不能换，因为里面还有窗口内的 token。
+**白话：** 先算出本步第一个 query 能看到的最早保留位置 $\mathrm{pos}_0 - N_{\mathrm{ret}}$，再数这个位置
+之前有多少个**完整**的 block；整块在它之前的都可以安全换成 0，而跨在边界上的那一块必须保留。
 
 **其中：**
 
 - $\mathrm{pos}_0$：该请求本步第一个被调度 token 的位置，即 `num_computed_tokens`，单位 token；
-- $N_{\mathrm{ret}}$：该 KV cache group 的 `sliding_window_reach`，等于
-  `SlidingWindowSpec.num_retained_tokens = sliding_window - 1 + extra_retained_tokens`
-  （`vllm/v1/kv_cache_interface.py:929`），单位 token；这里减 1 是因为窗口把 query 自己也算在内；
+- $N_{\mathrm{ret}}$：该 KV cache group 的 `KVCacheGroup.sliding_window_reach`（`vllm/v1/kv_cache_interface.py`），
+  由 `SlidingWindowManager.sliding_window_reach()`（`vllm/v1/core/single_type_kv_cache_manager.py`）计算为
+  `sliding_window - 1 + extra_retained_tokens`（单位 token；减 1 是因为窗口包含 query 自身，
+  `extra_retained_tokens` 为多模块投机解码等场景预留额外保留长度）；
 - $B_{\mathrm{blk}}$：该 group 的 manager block size，单位 token/block；
-- $n_{\mathrm{null}}$：从这一行开头数起要换成 null block 的表项个数，即逻辑块下标 $i<n_{\mathrm{null}}$ 的表项（无单位）。
+- $n_{\mathrm{null}}$：从该行开头数起要换成 null block 的表项个数，即逻辑块下标 $i < n_{\mathrm{null}}$ 的表项（无单位）。
 
 **怎么算出来：**
 
-1. 窗口大小为 `sliding_window` 时，位置 $\mathrm{pos}$ 的 query 能看到 $\mathrm{pos}-(\mathtt{sliding\_window}-1)\ldots\mathrm{pos}$ 这 `sliding_window` 个 token；
-   不加额外保留时 $N_{\mathrm{ret}}=\mathtt{sliding\_window}-1$（`extra_retained_tokens` 大于 0 时 $N_{\mathrm{ret}}$ 更大、窗口起点更靠前，只会少换几个块：额外保留的 token 不会被 attend，但它们的 block 要继续保留，见 `vllm/v1/kv_cache_interface.py` 里 `extra_retained_tokens` 的注释）。本步第一个 query 在 $\mathrm{pos}_0$，它能看到的最早位置是 $\mathrm{pos}_0-N_{\mathrm{ret}}$；
-   后面的 query 位置更大，窗口只会右移，所以位置小于 $\mathrm{pos}_0-N_{\mathrm{ret}}$ 的 token 本步没有任何 query 看得见。
-2. 若 $\mathrm{pos}_0-N_{\mathrm{ret}}\le0$，说明窗口还没离开序列开头，没有 token 在窗口外：$\max(\mathrm{pos}_0-N_{\mathrm{ret}},0)=0$，$n_{\mathrm{null}}=0$。
-3. 下面把 $\mathrm{pos}_0-N_{\mathrm{ret}}$ 口头叫作“窗口起点”（只是称呼，式子里仍写原来的算式）。
-   逻辑块 $i$ 装位置 $iB_{\mathrm{blk}}\ldots(i+1)B_{\mathrm{blk}}-1$。它整块在窗口起点之下，当且仅当最后一个位置 $(i+1)B_{\mathrm{blk}}-1<\mathrm{pos}_0-N_{\mathrm{ret}}$，
-   即 $(i+1)B_{\mathrm{blk}}\le\mathrm{pos}_0-N_{\mathrm{ret}}$，即 $i+1\le(\mathrm{pos}_0-N_{\mathrm{ret}})/B_{\mathrm{blk}}$。满足条件的 $i=0,1,\dots$ 恰有
-   $\lfloor(\mathrm{pos}_0-N_{\mathrm{ret}})/B_{\mathrm{blk}}\rfloor$ 个，这就是 $n_{\mathrm{null}}$。
-4. 含有窗口起点的那个块不满足上面的不等式，所以不被换掉，窗口内的 token 仍可读。
+1. 位置 $\mathrm{pos}$ 的 query 能看到 $\mathrm{pos} - (\mathtt{sliding\_window} - 1)\ldots\mathrm{pos}$ 共
+   `sliding_window` 个 token。本步最早的 query 在 $\mathrm{pos}_0$，计入 `extra_retained_tokens` 后，
+   最早需保留的位置是 $\mathrm{pos}_0 - N_{\mathrm{ret}}$；本步后续 query 位置更大，窗口只会右移。
+2. 若 $\mathrm{pos}_0 - N_{\mathrm{ret}} \le 0$，窗口还未离开序列开头，没有可屏蔽的块，故取 $\max(\cdot, 0)=0$，
+   $n_{\mathrm{null}}=0$。
+3. 逻辑块 $i$ 覆盖 $[iB_{\mathrm{blk}},\ (i+1)B_{\mathrm{blk}}-1]$。它整块在保留起点之前，当且仅当
+   $(i+1)B_{\mathrm{blk}} \le \mathrm{pos}_0 - N_{\mathrm{ret}}$，满足条件的 $i=0,1,\dots$ 恰好有
+   $\lfloor(\mathrm{pos}_0 - N_{\mathrm{ret}})/B_{\mathrm{blk}}\rfloor$ 个。
+4. 跨在边界上的那一块不满足上述不等式，因此原样保留。
 
-手算例子：$B_{\mathrm{blk}}=4$，`sliding_window=8`（无额外保留，所以 $N_{\mathrm{ret}}=7$），某请求 $\mathrm{pos}_0=30$。
-第一个 query 能看到 token 23～30，窗口起点 $30-7=23$。$n_{\mathrm{null}}=\lfloor (30-7)/4\rfloor=5$，
-逻辑块 0～4（token 0～19）整块在窗口之外；块 5 覆盖 token 20～23，含 token 23，所以保留。
-持久表里的一行 `[11, 4, 9, 6, 2, 8, 3, 5]` gather 到 forward 表后变成 `[0, 0, 0, 0, 0, 8, 3, 5]`。
-边界情形：$\mathrm{pos}_0=31$ 时窗口起点是 $31-7=24$，$n_{\mathrm{null}}=\lfloor24/4\rfloor=6$，块 5（token 20～23）恰好整块在窗口起点之下，这一行变成
-`[0, 0, 0, 0, 0, 0, 3, 5]`；$\mathrm{pos}_0=5$ 时 $5-7=-2<0$，$n_{\mathrm{null}}=0$，整行原样复制。
+**手算例子：** 设 $B_{\mathrm{blk}}=4$、`sliding_window=8`（无额外保留，故 $N_{\mathrm{ret}}=7$），某请求持久表行
+为 `[11, 4, 9, 6, 2, 8, 3, 5]`：
 
-**核对：**GPU 的 `_gather_block_tables_kernel` 里写作 `tl.where(reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0)`
-（`vllm/v1/worker/gpu/block_table.py:319-321`，`reach` 即 $N_{\mathrm{ret}}$，`first_pos` 即 $\mathrm{pos}_0$）；
-CPU runner 的 `CPUBlockTables.gather_block_tables()` 用 `num_computed_tokens[idx_mapping].sub(reach)`、`clamp_min_(0)`、`div(block_size, rounding_mode="floor")`
-算出同一个数（`vllm/v1/worker/cpu/block_table.py:133-136`）。上面三个算例都可以手算复核：$\lfloor(30-7)/4\rfloor=5$、$\lfloor(31-7)/4\rfloor=6$、$\max(5-7,0)=0$。
+- $\mathrm{pos}_0 = 30$：保留起点 $30-7=23$，$n_{\mathrm{null}}=\lfloor 23/4\rfloor=5$，逻辑块 0～4（token 0～19）
+  置 0，块 5（token 20～23）含 token 23 故保留，forward 行变成 `[0, 0, 0, 0, 0, 8, 3, 5]`；
+- $\mathrm{pos}_0 = 31$：保留起点 $31-7=24$，$n_{\mathrm{null}}=\lfloor 24/4\rfloor=6$，块 5 也完全落出窗口，
+  forward 行变成 `[0, 0, 0, 0, 0, 0, 3, 5]`；
+- $\mathrm{pos}_0 = 5$：$5-7=-2 < 0$，$n_{\mathrm{null}}=0$，整行原样复制。
+
+**核对：** GPU 侧 `_gather_block_tables_kernel` 的 `MASK_SLIDING_WINDOW` 分支执行
+`tl.where(reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0)`，读源表时用
+`mask=(offset >= num_null) & (offset < num_blocks), other=0`，只改本步 forward 表而不改持久表；
+CPU 侧 `CPUBlockTables.gather_block_tables()` 用 `num_computed_tokens[idx_mapping].sub(reach).clamp_min_(0).div(block_size, rounding_mode="floor")`
+算出同一个数。上游测试 `test_gather_block_tables_nulls_blocks_below_sliding_window` 固定了该行为。
 
 ```mermaid
 flowchart TD
-    ROW["持久表中的一行: 逻辑块 0..末块 的 block ID"] --> CALC["n_null = floor(max(pos_0-N_ret, 0) / B_blk)"]
-    OFF["关闭条件: N_ret=0(无滑窗)/ context parallelism>1 / 未传 num_computed_tokens"] -.-> COPY
-    CALC --> SPLIT{"逻辑块下标 i < n_null ?"}
-    SPLIT -->|"是: 整块在窗口下沿之外"| NULL["写入 null block (ID 0)"]
-    SPLIT -->|"否: 窗口内或跨窗口边界"| COPY["原样复制 block ID"]
-    NULL --> OUT["forward 使用的 block table 行"]
+    ROW["persistent block table row"] --> CALC["n_null = floor(max(pos_0 - N_ret, 0) / B_blk)"]
+    OFF["disabled when N_ret = 0, cp_size > 1, or num_computed_tokens is None"] -.-> COPY
+    CALC --> SPLIT{"logical block index i < n_null ?"}
+    SPLIT -->|"yes: wholly below window"| NULL["write null block (ID 0)"]
+    SPLIT -->|"no: inside or straddling window"| COPY["copy real block ID"]
+    NULL --> OUT["forward block table row"]
     COPY --> OUT
-    OUT --> KERN["attention kernel 读 KV tile: 跨窗口起点的 tile 只会读到合法块"]
 ```
 
-> **读图方法：** 这是 `gather_block_tables` 在滑窗 group 上的判定流程图。先从上向下看一行 block table 如何先算出 $n_{\mathrm{null}}$，再沿“是/否”两条分支看每个表项被置零还是原样复制；虚线表示整个屏蔽步骤被关闭时直接走复制分支。
-
-这一步发生在 gather 的 Triton kernel 里（`_gather_block_tables_kernel` 的 `MASK_SLIDING_WINDOW` 分支，
-`vllm/v1/worker/gpu/block_table.py:275` 起，`num_null` 在 `:314-321`），读源块时用
-`mask=(offset >= num_null) & (offset < num_blocks), other=0` 把前 `num_null` 项读成 0，所以不改动持久表本身，
-只影响本步的 forward 表。上游修复是 [e1f314164](https://github.com/vllm-project/vllm/commit/e1f314164)
-（[#60767](https://github.com/vllm-project/vllm/pull/60767)），测试为
-`test_gather_block_tables_nulls_blocks_below_sliding_window`。
+> **读图方法：** 从上向下追踪单条请求的 block table 行：先算需要置零的前缀块数 `n_null`，再对每个逻辑块
+> 下标 `i` 二选一。虚线表示屏蔽开关关闭时跳过置零，直接整行复制。
 
 [源码] `vllm/v1/worker/gpu/block_table.py` - `BlockTables.gather_block_tables`、`_gather_block_tables_kernel`
 
-[源码] `vllm/v1/kv_cache_interface.py` - `SlidingWindowSpec.num_retained_tokens`
+[源码] `vllm/v1/kv_cache_interface.py` - `KVCacheGroup.sliding_window_reach`
+
+[源码] `vllm/v1/core/single_type_kv_cache_manager.py` - `SlidingWindowManager.sliding_window_reach`
 
 ### 6.6.5 长 prompt 的 staged write：一行按 1024 个元素分块并行
 
-staged write 的任务是把“某个请求行从第几列起写入哪些 block ID”提交到设备上的持久表。
-新请求的 prompt 很长时，一行可以有上千个 block ID。v0.32.0 里一条写入由一个 Triton program 循环复制；
-v0.33.0 把 kernel grid 改成二维：第 0 维是本批的写入条数，第 1 维是块数 $n_{\mathrm{chunk}}$，
-每个 program 只复制 `_WRITE_BLOCK_SIZE = 1024` 个元素（`vllm/v1/worker/gpu/buffer_utils.py:27`）。
+当一个新请求的 prompt 非常长时，单条 staged write 可能一次追加上千个 block ID。为了避免一个 Triton
+program 串行循环搬运整行，`_apply_write_kernel` 使用二维 grid `(num_writes, n_chunk)`：第 0 维对应
+写入条数，第 1 维把每条写入按 `_WRITE_BLOCK_SIZE = 1024` 个元素切块并行复制：
 
 $$
 n_{\mathrm{chunk}}=\max\left(\left\lceil \frac{E_{\mathrm{max}}}{1024} \right\rceil,\ 1\right)
 $$
 
-**白话：**每个 program 只管 1024 个元素；用本批所有写入里最长的一条决定要几块，这样最长的那条也能被完整覆盖；
-`max(…, 1)` 保证 grid 第 1 维至少为 1。
+**白话：** 每个 program 最多搬 1024 个 int32 元素；按本批里最长那条写入决定要切几块，让所有写入共用
+同一个二维 grid，短的写入超出自身长度的块会被 mask 跳过。
 
-**其中：**
+**其中：** $E_{\mathrm{max}}$ 是本批 staged write 中最长一条的元素数（单 group 取 `_staged_write_max_len`，
+多 group 在 `FusedStagedWriter.apply()` 中取各 tensor 最大值，单位 int32 元素）；$1024$ 为
+`_WRITE_BLOCK_SIZE`；$n_{\mathrm{chunk}}$ 是 grid 第 1 维大小（块数），由 `_num_write_chunks()` 计算。
 
-- $E_{\mathrm{max}}$：本批 staged write 中最长一条的元素数（`_staged_write_max_len`，`StagedWriteTensor` 在 `:169`，
-  单 group 与 `FusedStagedWriter.apply` 都取各 tensor 的最大值），单位是 block table 里的 int32 元素；
-- $1024$：`_WRITE_BLOCK_SIZE`，每个 program 负责的元素数；
-- $n_{\mathrm{chunk}}$：grid 第 1 维大小，由 `_num_write_chunks`（`:369`）计算，单位是块（chunk）。
+**怎么算出来：** 覆盖 $E_{\mathrm{max}}$ 个元素至少需要 $\lceil E_{\mathrm{max}}/1024\rceil$ 个 program；
+当 $E_{\mathrm{max}}=0$ 时外层 $\max(\cdot, 1)$ 保证 grid 维度至少为 1。例如本批 3 条写入长度分别为
+5、3000、64，则 $E_{\mathrm{max}}=3000$，$n_{\mathrm{chunk}}=\lceil 3000/1024\rceil=3$，grid 为 `(3, 3)`
+共 9 个 program；长度 5 的写入仅第 0 块实际读写，其余块因 `block < content_len` 为假而空过。
 
-**怎么算出来：**
-
-1. 每个 program 复制 1024 个元素，所以覆盖 $E_{\mathrm{max}}$ 个元素需要 $\lceil E_{\mathrm{max}}/1024\rceil$ 个 program：
-   整除时刚好用完，有余数时最后一个 program 只用一部分（其余位置被 mask 掉）。
-2. 所有写入共用一次 kernel launch、同一个 grid 第 1 维，所以第 1 维必须够最长的那一条，按最长的 $E_{\mathrm{max}}$ 来算；短的写入多出来的 program 全被 mask 掉。
-3. $E_{\mathrm{max}}=0$ 时 $\lceil 0/1024\rceil=0$，外面的 $\max(\cdot,1)$ 把它抬到 1。
-
-边界值：$E_{\mathrm{max}}=1024$ 得 1，$E_{\mathrm{max}}=1025$ 得 $\lceil1025/1024\rceil=2$。
-
-手算例子：本批有 3 条写入，长度分别为 5、3000、64 个元素，则 $E_{\mathrm{max}}=3000$，
-$n_{\mathrm{chunk}}=\lceil 3000/1024\rceil=3$（$3\times1024=3072\ge3000$，而 $2\times1024=2048<3000$），grid 为 $(3,3)$ 共 $3\times3=9$ 个 program；长度 5 的那条只有第 0 块有活干，
-其余 program 的 mask 全为假，不读也不写。
-
-**核对：**`_num_write_chunks(max_len)` 就是 `max(triton.cdiv(max_len, _WRITE_BLOCK_SIZE), 1)`（`vllm/v1/worker/gpu/buffer_utils.py:369-371`）；
-kernel 里每个 program 用 `tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)` 取自己的 1024 元素并用 `block < content_len` 做 mask（`:405-406`）。
+**核对：** `_num_write_chunks()`（`vllm/v1/worker/gpu/buffer_utils.py`）返回
+`max(triton.cdiv(max_len, _WRITE_BLOCK_SIZE), 1)`；`StagedWriteTensor.apply_write()` 与
+`FusedStagedWriter.apply()` 都以 `(num_writes, _num_write_chunks(max_len))` 启动 `_apply_write_kernel`。
+上游测试 `test_block_tables_fused_write_spans_multiple_chunks` 固定了跨多块写入的正确性。
 
 ```mermaid
 flowchart LR
-    W["staged writes: 行号 / 起始列 / 内容 / 累计长度"] --> MAXL["E_max = 最长一条的元素数"]
-    MAXL --> GRID["grid = (写入条数, n_chunk)"]
-    GRID --> P0["program (写入 w, 块 0): 复制内容 [0, 1024)"]
-    GRID --> P1["program (写入 w, 块 1): 复制内容 [1024, 2048)"]
-    GRID --> PK["program (写入 w, 块 c): 复制内容 [1024c, 1024(c+1))，越过本条长度的位置被 mask 掉"]
-    P0 --> DST["持久 block table 第 row_i 行，从 start_i 列起"]
+    W["staged writes (row, start, contents, cu_lens)"] --> MAXL["E_max = max length in batch"]
+    MAXL --> GRID["2D grid = (num_writes, n_chunk)"]
+    GRID --> P0["program (w, 0): elements [0, 1024)"]
+    GRID --> P1["program (w, 1): elements [1024, 2048)"]
+    GRID --> PK["program (w, c): elements [1024c, 1024(c+1))"]
+    P0 --> DST["persistent block table row_w from start_w"]
     P1 --> DST
     PK --> DST
 ```
 
-> **读图方法：** 这是 staged write kernel 的并行划分图。先看左侧的输入如何决定 grid 的两个维度，再看每个 program 只负责一条写入的一个 1024 元素片段，最后都汇到同一张持久表；第一遍不必关心 Triton 细节，只需确认“写入条数 × 分块数”就是并行度。
-
-这只改变并行方式，不改变语义：写到哪一行、哪一列起、写什么内容都与分块前一致，所以
-上文单 group `apply_write()` 与多 group `FusedStagedWriter.apply()` 的描述仍然成立
-（二者都以 `_apply_write_kernel[(…, _num_write_chunks(max_len))]` 启动，`:271`、`:354`；
-kernel 本体在 `:375`）。官方 v0.33.0 release notes 把该改动列为 GB200 上长 prompt staged write 提速 31–120 倍，
-这是上游 PR 的自述数字，本书没有复测。上游提交是
-[fc2b6ab45](https://github.com/vllm-project/vllm/commit/fc2b6ab45)
-（[#62698](https://github.com/vllm-project/vllm/pull/62698)），测试为
-`test_block_tables_fused_write_spans_multiple_chunks`。
+> **读图方法：** 从左到右看二维并行的切分方式：左侧收集全部写入并找出最长条 `E_max`，中间决定 grid 的两维
+> 大小，右侧每个 program 只负责一条写入中的一段 1024 元素并写回目标持久表。
 
 [源码] `vllm/v1/worker/gpu/buffer_utils.py` - `StagedWriteTensor.apply_write`、`FusedStagedWriter.apply`、`_num_write_chunks`、`_apply_write_kernel`
 
 ## 6.7 Slot Mapping：本轮 K/V 写到哪里
 
-Block table 回答的是“请求的逻辑历史在哪里”。本轮模型新算出的 K/V 是按 batch token
-连续排列的，例如：
+Block table 回答的是“请求的逻辑历史在哪里”。但本轮模型新算出的 K/V 是把所有请求的新 token 拼成
+一条展平张量：
 
 ```text
 flat key tensor:
 [A-pos4, A-pos5, B-pos9, C-pos2, C-pos3, C-pos4]
 ```
 
-为了把每个元素写到各自请求的物理 KV 页，需要一个同长度的 `slot_mapping`：
+要把每一行新 K/V 分散写进各自请求的物理页，就需要一个同长度的一维数组 `slot_mapping`。在普通非 CP
+情况下，它对每个 scheduled position 使用 6.4 节同一个地址公式（按该 group 的 manager block size）。
 
-```mermaid
-flowchart LR
-    K0["flat K/V row 0: A pos4"] --> S0["slot mapping 0"] --> C0["A physical slot"]
-    K1["flat K/V row 1: A pos5"] --> S1["slot mapping 1"] --> C1["A physical slot"]
-    K2["flat K/V row 2: B pos9"] --> S2["slot mapping 2"] --> C2["B physical slot"]
-    K3["flat K/V row 3: C pos2"] --> S3["slot mapping 3"] --> C3["C physical slot"]
-```
+**一个直觉区别：投递快件 vs 按目录查书。**
 
-> **读图方法：** 阅读“Slot Mapping：本轮 K/V 写到哪里”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从左向右建立顺序，第二遍再核对分支发生的条件。
-
-在普通非 CP 情况下，它对每个 scheduled position 使用 6.4 节同一个公式，并以当前
-cache group 的 manager block size 为单位。区别在于输出形态：
-
-- block table 是每请求一行，必要时经 `AttentionGroup` 转换后供 attention 读取；
-- slot mapping 是每个本轮 token 一个扁平 slot，供 KV update 做 scatter write。
-
-**读写地址的直觉：投递快件与按目录查书。** 对某个 cache group，slot mapping
-可以看作本轮 token 的投递地址表；block table 则是读取历史时使用的目录。
-
-- **写入**：扁平的是 token 这一维；K/V 本身还包含 head 与向量维度，不是只有
-  一个数的一维数组。第 $i$ 行 K/V 按 `slot_mapping[i]` 写入对应物理槽。
-- **读取**：整个 batch 的 block table 通常是二维的，一个请求使用其中一行。
-  kernel 按该行寻找所需 K/V；它可边读 tile 边计算，不必先重建完整连续 K/V 数组。
-
-[源码] `vllm/v1/attention/backends/flash_attn.py` - `FlashAttentionImpl.do_kv_cache_update`、`forward`
+- **写本轮新 K/V（`slot_mapping`）：** 像给本轮每个新 token 贴上一张投递地址单。注意展平的是 token 维，
+  每一行 K/V 仍带 head 与 head_dim 维度；KV update 按 `slot_mapping[i]` 把第 $i$ 行 scatter 到物理槽。
+  另外，GPU 侧 `make_slot_mappings()`（`vllm/v1/worker/gpu/block_table.py`）会把每组行步距向上对齐到
+  16 个 int64（128 字节），以满足部分底层 kernel 的基址对齐要求。
+- **读历史 K/V（`block_table`）：** 像按目录查书。整个 batch 的 block table 是二维的，每个请求占一行；
+  attention kernel 按行逐 tile 读取历史 K/V，不需要先把分散的物理块拷成连续数组。
 
 ```mermaid
 flowchart TB
-    POS["scheduled positions"] --> FORMULA["position plus block table"]
-    FORMULA --> SM["slot mapping per input token"]
-    NEWKV["new K/V rows"] --> SCATTER["reshape and cache scatter"]
+    POS["scheduled positions"] --> FORMULA["6.4 formula with manager block_table"]
+    FORMULA --> SM["slot_mapping (1D per new token)"]
+    NEWKV["flat new K/V rows"] --> SCATTER["reshape_and_cache scatter write"]
     SM --> SCATTER
     SCATTER --> CACHE["paged KV cache"]
-    BT["request block table"] --> READ["attention paged read"]
+    BT["kernel block_table (2D per request)"] --> READ["attention paged read"]
     CACHE --> READ
 ```
 
-> **读图方法：** 这张图用于压缩“Slot Mapping：本轮 K/V 写到哪里”的整体关系。先从上向下找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 把这张图分成上下两半读：上半部分是“写路径”（本轮新算出的 K/V 经 `slot_mapping` 写入分页
+> cache），下半部分是“读路径”（attention kernel 经 `block_table` 按逻辑顺序读取包含历史与新写入的 KV）。
+> 两套地址服务于读写两种不同访问模式。
+
+[源码] `vllm/v1/worker/gpu/block_table.py` - `make_slot_mappings`、`BlockTables.compute_slot_mappings`
+
+[源码] `vllm/v1/attention/backends/flash_attn.py` - `FlashAttentionImpl.do_kv_cache_update`、`forward`
 
 ### 6.7.1 `PAD_SLOT_ID` 不是物理 block 0
 
-`PAD_SLOT_ID=-1` 表示该 token 不应写缓存，例如 graph padding 或 context parallelism 中非本
-rank 所属的位置。物理 block 0 则通常是保留的合法 null block ID，两者语义不同：
+`PAD_SLOT_ID = -1` 表示“跳过这个 token 的缓存写入”，常见于 CUDA Graph padding 或 context parallelism
+中不属于当前 rank 的位置。物理 block 0 则是第 05 章保留的合法 null block ID，二者含义完全不同：
 
 | 值 | 层次 | 含义 |
 |---|---|---|
-| `slot=-1` | token 写入 | 跳过这次写入 |
-| `block_id=0` | block table | 指向保留 null block |
+| `slot = -1` | token 写入（`slot_mapping`） | 跳过这次 KV 写入，无副作用 |
+| `block_id = 0` | 块目录（`block_table`） | 指向保留 null block 的合法地址 |
 
-```mermaid
-flowchart LR
-    PAD["slot mapping = -1"] --> NOP["no cache write"]
-    ZERO["block table entry = 0"] --> NB["valid address in null block"]
-```
-
-> **读图方法：** 这是“`PAD_SLOT_ID` 不是物理 block 0”的流程图。先从左向右只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
-
-对不使用 token-to-KV-slot 语义的 Mamba/GDN 状态 group，当前代码还能整体关闭 slot mapping，
-返回全 `-1`，而 block table 仍可被当作 recurrent state block index 使用。
+对于不使用逐 token KV 槽位的状态层（例如 Mamba/GDN），`BlockTables` 通过 `slot_mapping_enabled`
+整体关闭该组的 slot mapping，让 kernel 直接返回全 `-1`，同时保留 block table 用来索引状态块。
 
 ### 6.7.2 Context Parallelism 会先改成 local position
 
-启用 DCP 且当前 group 的 `dcp_sharded=True` 时，不是每个逻辑 token 都属于当前 rank。
-v0.31.0 将该属性逐组传入 slot-mapping kernel；复制型 group 保留原始 positions，所有 rank
-都视为 local，不能对主模型与 draft group 无条件使用同一套 DCP 地址换算。
-对分片 group，kernel 先根据 virtual block、interleave、
-rank 判断位置是否本地，再把 global position 压缩成 local position；非本地位置得到 `-1`。
+启用 Decode Context Parallelism（DCP，`cp_size > 1`）时，并不是所有 KV cache group 都做分片：
+`BlockTables` 把每组的 `dcp_sharded` 标志传给 `_compute_slot_mappings_kernel`。复制型 group
+（`dcp_sharded=False`）保留原始 `positions`，所有 rank 都视为本地；只有分片型 group（`dcp_sharded=True`）
+会先根据 virtual block、`cp_interleave` 和 `cp_rank` 判断该位置是否归本 rank 所有——归本 rank 就压缩成
+`local_positions` 再套 6.4 节公式，否则直接填 `PAD_SLOT_ID = -1`。
 
 ```mermaid
 flowchart TD
-    GP["global logical position"] --> V["virtual block and interleave"]
-    V --> LOCAL{"owned by this CP rank?"}
-    LOCAL -->|"no"| PAD["PAD slot -1"]
-    LOCAL -->|"yes"| LP["compressed local position"]
-    LP --> MAP["block table address formula"]
+    GP["global logical position"] --> SH{"dcp_sharded for this group?"}
+    SH -->|"no: replicated group"| MAP["6.4 block table address formula"]
+    SH -->|"yes"| LOCAL{"owned by this CP rank?"}
+    LOCAL -->|"no"| PAD["PAD_SLOT_ID = -1"]
+    LOCAL -->|"yes"| LP["compress to local_positions"] --> MAP
 ```
 
-> **读图方法：** 阅读“Context Parallelism 会先改成 local position”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 从全局逻辑位置进入，先看该 KV cache group 是否开启分片：未分片直接走普通公式；分片组
+> 再判断归属，只有本 rank 负责的 token 才换算成局部位置并落槽，其余全部跳过写入。
 
-本章不展开 DCP 的通信和局部序列布局；第 09 章会回到这条路径。这里先记住：普通公式仍是
-核心，但 position 在进入公式前可能先被映射到本 rank 的局部坐标。
+DCP 的跨卡通信和局部序列布局留在第 09 章展开；这里只需记住：**普通地址公式仍是核心，DCP 只是在进入
+公式前多做了一步坐标过滤与压缩。**
 
 ## 6.8 Ragged Batch：两个边界数组胜过 padding 矩阵
 
-Continuous Batching 的同一轮可以包含不同 query length：
+Continuous Batching 允许同一轮里的请求拥有完全不同的 query 长度：
 
 ```text
-A: scheduled 3 tokens
-B: scheduled 1 token
-C: scheduled 2 tokens
+A: 本轮新算 3 个 token
+B: 本轮新算 1 个 token
+C: 本轮新算 2 个 token
 ```
 
-模型输入可直接扁平为 6 个 token，用累计边界：
+如果把它们 pad 成二维矩阵 `[3, 3]`，会浪费 3 个空槽。vLLM 直接把所有请求的本轮 token 展平为一条
+长度为 6 的一维序列，只用一个长度为 `num_reqs + 1` 的累计起点数组 `query_start_loc` 标记边界：
 
 ```text
 query_start_loc = [0, 3, 4, 6]
 ```
 
-于是请求 $r$ 的 query 区间，以及它的 query length 是：
+于是请求 $r$ 的 query 区间和 query 长度分别是：
 
 $$
 [\mathrm{qsl}_r,\ \mathrm{qsl}_{r+1}),\qquad N_{q,r} = \mathrm{qsl}_{r+1} - \mathrm{qsl}_r
 $$
 
-**白话：**`query_start_loc` 是“每个请求的 query 在展平 batch 里从第几行开始”的累计表；
-请求 $r$ 占的行就是从自己的起点到下一个请求的起点（不含），长度是两个起点之差。
+**白话：** `query_start_loc` 记录每个请求在展平 batch 里从第几行开始；请求 $r$ 占用的区间就是从自己起点
+到下一个请求起点（左闭右开），两起点相减就是它的 query 长度。
 
-**其中：**$\mathrm{qsl}_r$ 是 `query_start_loc[r]`，请求 $r$ 的 query 在展平 batch 里的起点（行号，从 0 起，单位 token）；
-区间写成 `[a, b)` 表示含 a、不含 b；$N_{q,r}$ 是请求 $r$ 本步的 query token 数（单位 token）。
+**其中：** $\mathrm{qsl}_r$ 是 `query_start_loc[r]`（行号，从 0 起，单位 token）；$N_{q,r}$ 是请求 $r$ 本步的
+query token 数（单位 token）。
 
-**怎么算出来：**
+**怎么算出来：** 设 $\mathrm{qsl}_0=0$，每个请求紧接在前一个后面，故 $\mathrm{qsl}_{r+1}=\mathrm{qsl}_r+N_{q,r}$，
+即对各请求 query 长度求前缀和。代入 $(3, 1, 2)$ 得 $\mathrm{qsl}=[0, 3, 4, 6]$：A 占 `[0, 3)`（第 0、1、2 行），
+B 占 `[3, 4)`（第 3 行），C 占 `[4, 6)`（第 4、5 行），末项 `6` 正好等于本步有效 token 总数。
 
-1. 起点从 0 开始：$\mathrm{qsl}_0=0$。
-2. 每个请求排在上一个请求后面，所以下一个起点 = 上一个起点 + 上一个请求本步的 query 长度，即 $\mathrm{qsl}_{r+1}=\mathrm{qsl}_r+N_{q,r}$，也就是各请求 query 长度的累加和。
-3. 这一式移项就是 $N_{q,r}=\mathrm{qsl}_{r+1}-\mathrm{qsl}_r$；区间“含起点不含终点”使相邻请求既不空隙也不重叠，最后一个起点等于本步 token 总数。
+**核对：** GPU Model Runner 的 `prepare_inputs()`（`vllm/v1/worker/gpu/model_runner.py`）先置
+`query_start_loc_np[0] = 0`，用 `np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])`
+求前缀和，并把后面的 padding 位置填成 `num_tokens` 以保持非递减；随书 `build_query_start_loc()` 做同一件事。
 
-代入 A、B、C 三个请求，$(N_{q,\mathrm{A}},N_{q,\mathrm{B}},N_{q,\mathrm{C}})=(3,1,2)$：$\mathrm{qsl}=[0,\ 0+3,\ 3+1,\ 4+2]=[0,3,4,6]$。
-请求 A 的区间是 $[0,3)$，占第 0、1、2 行；B 是 $[3,4)$，占第 3 行；C 是 $[4,6)$，占第 4、5 行。
-反过来验算：$N_{q,\mathrm{A}}=3-0=3$，$N_{q,\mathrm{B}}=4-3=1$，$N_{q,\mathrm{C}}=6-4=2$，合计 $6$ 个 token，等于最后一个起点。
-
-**核对：**GPU runner 在 `vllm/v1/worker/gpu/model_runner.py:1534-1535` 先置 `query_start_loc_np[0] = 0`，再用 `np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])` 求累加和（`:1538` 把后面的 padding 位置填成 token 总数以保持非递减）；
-随书 `build_query_start_loc()` 做同一件事。
-
-```mermaid
-flowchart LR
-    F["flat query rows 0..5"] --> A["A uses 0..2"]
-    F --> B["B uses 3"]
-    F --> C["C uses 4..5"]
-    Q["query start loc 0,3,4,6"] --> A
-    Q --> B
-    Q --> C
-```
-
-> **读图方法：** 这张图用于压缩“Ragged Batch：两个边界数组胜过 padding 矩阵”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
-
-`seq_lens[r]` 是本轮执行后请求可见的总序列长度。已计算 context 长度可以在设备上得到：
+有了 `query_start_loc`，再配上 `seq_lens[r]`（本轮执行后请求可见的总序列长度 $S_r$），就能随时还原
+该请求本轮之前已经算好的历史上下文长度：
 
 $$
 N_{\mathrm{ctx},r} = S_r - N_{q,r}
 $$
 
-**白话：**请求这一步要看的总长度，减去这一步新算的 query 行数，剩下的就是之前已经算过、只需要从 cache 里读的 context。
+**白话：** 本步可见的总长度减去本步新算的 query 长度，剩下的就是之前已经算过、只须从 KV cache 里读出的历史。
 
-**其中：**$S_r$ 是请求 $r$ 本步执行后可见的总序列长度（`seq_lens[r]`，单位 token）；$N_{q,r}$ 是它本步的 query token 数；
-$N_{\mathrm{ctx},r}$ 是已有的 context token 数，也就是 `num_computed_tokens`（单位 token）。
+**其中：** $S_r$ 是 `seq_lens[r]`（本步可见总长度，单位 token）；$N_{q,r}$ 是本步 query token 数；
+$N_{\mathrm{ctx},r}$ 是已有历史上下文长度 `num_computed_tokens`（单位 token）。
 
-**怎么算出来：**请求本步执行后能看到的 token，由两部分组成：之前已经算完的 $N_{\mathrm{ctx},r}$ 个，加上这一步新算的 $N_{q,r}$ 个，
-即 $S_r=N_{\mathrm{ctx},r}+N_{q,r}$（源码里 `seq_len = num_computed_tokens + query_len`，
-`vllm/v1/worker/gpu/input_batch.py:383`；本步各 query 的位置从 `num_computed_tokens` 起依次加 1，`:389`）。移项得 $N_{\mathrm{ctx},r}=S_r-N_{q,r}$。
-下面的表就是用这个式子算的：A 的 $11-3=8$，B 的 $25-1=24$，C 的 $6-2=4$，单位都是 token。
+**怎么算出来：** 请求本步可见的 token 由历史 $N_{\mathrm{ctx},r}$ 与本步新算 $N_{q,r}$ 拼接而成，即
+$S_r = N_{\mathrm{ctx},r} + N_{q,r}$，移项即得上式。以三个请求为例：
 
-例如：
-
-| request | query interval | query len | seq len | prior context |
+| request | query interval | query len $N_{q,r}$ | seq len $S_r$ | prior context $N_{\mathrm{ctx},r}$ |
 |---|---|---:|---:|---:|
-| A | `[0,3)` | 3 | 11 | 8 |
-| B | `[3,4)` | 1 | 25 | 24 |
-| C | `[4,6)` | 2 | 6 | 4 |
+| A | `[0, 3)` | 3 | 11 | 8 |
+| B | `[3, 4)` | 1 | 25 | 24 |
+| C | `[4, 6)` | 2 | 6 | 4 |
 
-**核对：**表中三行都满足 $S_r=N_{\mathrm{ctx},r}+N_{q,r}$（$8+3=11$、$24+1=25$、$4+2=6$）。GPU 的 `vllm/v1/worker/gpu/input_batch.py:383` 写 `seq_len = num_computed_tokens + query_len`，
-`query_len` 是 `query_start_loc` 相邻两项之差（`:379-381`），`:389` 的 `pos = num_computed_tokens + block` 让本步 query 的位置从 $N_{\mathrm{ctx},r}$ 起依次加 1；
-反向的 device 计算见下面的 `compute_num_computed_tokens()`（`vllm/v1/attention/backend.py:491`）。
+**核对：** GPU 侧 `_prepare_pos_seq_lens_kernel`（`vllm/v1/worker/gpu/input_batch.py`）用
+`query_len = end - start` 与 `seq_len = num_computed_tokens + query_len` 写入 `seq_lens`，并从
+`num_computed_tokens` 起递增生成本步 `positions`；反向的设备端计算在
+`CommonAttentionMetadata.compute_num_computed_tokens()`（`vllm/v1/attention/backend.py`）中执行
+`seq_lens - (query_start_loc[1:] - query_start_loc[:-1])` 并缓存到 `_num_computed_tokens_cache`。
 
 ```mermaid
-flowchart TB
-    QL["query lengths: 3,1,2"] --> ADD["add prior context: 8,24,4"]
-    ADD --> SL["sequence lengths: 11,25,6"]
-    START["query start loc"] --> QL
+flowchart LR
+    QSL["query_start_loc = [0, 3, 4, 6]"] --> FLAT["flat Q rows: A(0..2) | B(3) | C(4..5)"]
+    QSL --> QL["query_lens = [3, 1, 2]"]
+    CTX["prior context = [8, 24, 4]"] --> ADD["seq_lens = context + query_lens"]
+    QL --> ADD
+    ADD --> SL["seq_lens = [11, 25, 6]"]
 ```
 
-> **读图方法：** 这是“Ragged Batch：两个边界数组胜过 padding 矩阵”的流程图。先从上向下只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** `query_start_loc` 同时做两件事：切分左侧展平后的 query 行，以及相邻作差得出每个请求的
+> `query_lens`。再与历史上下文长度相加，就得到 kernel 读取历史与新 KV 所需的 `seq_lens`。
 
-**源码事实：** `CommonAttentionMetadata.compute_num_computed_tokens()`（`vllm/v1/attention/backend.py:491`）
-在 device 上执行 `seq_lens - query_lens`（即上面的 $S_r-N_{q,r}$），其中 `query_lens` 就是 `query_start_loc` 的相邻差（`:494`，即 $N_{q,r}$），结果缓存在
-`_num_computed_tokens_cache`。旧的 `naive_query_lens()` 辅助方法随 #63373 删除，调用者直接用这个相邻差。
+[源码] `vllm/v1/worker/gpu/model_runner.py` - `GPUModelRunner.prepare_inputs`
+
+[源码] `vllm/v1/worker/gpu/input_batch.py` - `_prepare_pos_seq_lens_kernel`
+
+[源码] `vllm/v1/attention/backend.py` - `CommonAttentionMetadata.compute_num_computed_tokens`
 
 ## 6.9 Prefill、Decode 与 Mixed Batch
 
-“prefill kernel”和“decode kernel”是有用的性能直觉，但当前统一接口更接近 ragged attention：
-metadata 描述每个请求的 query 长度和可见 KV 长度，具体 backend 再选择内部算法。
+“prefill kernel”和“decode kernel”是很有用的性能直觉，但 vLLM 的统一接口面向的是更一般的 ragged
+attention：metadata 只如实描述每个请求的 `query_len` 和 `seq_len`，具体 backend 再据此选择内部算法。
 
-### 6.9.1 Prefill
+### 6.9.1 Prefill 与 Decode 的工作负载差异
 
-首次处理长 prompt 时，query length 通常大于 1；同一批新 K/V 既要写 cache，也参与本轮因果
-attention。
+尽管统一接口用同一套 ragged metadata 描述两类请求，它们在计算形态和访存特征上仍有明显差别：
 
-```mermaid
-flowchart LR
-    P["long prompt chunk"] --> QKV["many Q/K/V rows"]
-    QKV --> WRITE["scatter new K/V"]
-    QKV --> ATTN["causal attention over context plus chunk"]
-```
+- **Prefill：** 首次处理长 prompt（或 chunked prefill 片段）时，单个请求的 query 长度通常大于 1；
+  这批新算出的 K/V 既要写进 KV cache，也要在同一轮参与因果 attention。
+- **Decode：** 普通自回归生成时，每个请求本轮只有 1 个 query，却要扫描不断增长的历史 KV 缓存。
+  这往往偏向显存带宽敏感（memory-bandwidth-sensitive），但不能脱离具体 head 布局、量化、batch size、
+  split-K 和 CUDA Graph 直接下性能结论。
 
-> **读图方法：** 阅读“Prefill”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从左向右建立顺序，第二遍再核对分支发生的条件。
+### 6.9.2 Mixed batch：同轮混跑多种长度
 
-### 6.9.2 Decode
-
-普通自回归 decode 每个请求本轮通常只有一个 query，但它要读取越来越长的 KV 历史：
-
-```mermaid
-flowchart LR
-    Q["one query token"] --> SCORE["score against long paged KV"]
-    SCORE --> REDUCE["softmax and value reduction"]
-    REDUCE --> O["one output row"]
-```
-
-> **读图方法：** 这张图用于压缩“Decode”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
-
-这通常是 memory-bandwidth-sensitive workload：query 很少，历史 K/V 读取很多。但不能只凭这句
-话判断某个真实配置的瓶颈，还要考虑 head layout、quantization、batch、split-K、graph 和设备。
-
-### 6.9.3 Mixed batch
-
-Continuous Batching 可让一个长 prompt chunk 与多个 decode 请求同轮执行：
+在 Continuous Batching 下，一个 128-token 的 prompt chunk、多个单 token decode 请求和一个短扩展请求
+（例如投机解码验证）可以打包进同一条展平 tensor：
 
 ```mermaid
 flowchart TB
-    A["A prefill query len 128"] --> FLAT["one flat query tensor"]
-    B["B decode query len 1"] --> FLAT
-    C["C decode query len 1"] --> FLAT
-    D["D short extend query len 4"] --> FLAT
-    FLAT --> META["ragged metadata preserves boundaries"]
-    META --> BACKEND["backend handles supported mixture"]
+    A["req A: prefill (query_len = 128)"] --> FLAT["one flat query tensor"]
+    B["req B: decode (query_len = 1)"] --> FLAT
+    C["req C: decode (query_len = 1)"] --> FLAT
+    D["req D: spec/extend (query_len = 4)"] --> FLAT
+    FLAT --> META["ragged metadata (query_start_loc, seq_lens)"]
+    META --> BACKEND["backend dispatches supported kernel(s)"]
 ```
 
-> **读图方法：** 这是“Mixed batch”的流程图。先从上向下只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 四条不同阶段、不同长度的请求先在顶部拼成一条连续的扁平 query，再配上 ragged metadata
+> 保留各自边界，最后由具体 backend 决定是用统一 kernel 还是内部分流执行。
 
-不能因为 backend 支持 prefill 和 decode，就自动推断它支持任意 mixed batch、spec decode、
-CUDA Graph 或所有 attention feature。能力验证和 metadata builder 正是为这些组合边界存在。
+需要警惕一个误区：一个 backend 分别支持 prefill 和 decode，并不自动意味着它支持任意 mixed batch、
+投机解码或 FULL CUDA Graph。正因如此，系统才需要下一节的统一元数据与能力校验机制。
 
 ## 6.10 `CommonAttentionMetadata`：跨后端的最小公共语言
 
-当前 dataclass 的核心字段可按四组理解：
+不同 attention backend 需要的参数五花八门，但它们都要从 Model Runner 拿到同一套基础事实。
+`CommonAttentionMetadata`（`vllm/v1/attention/backend.py`）就是这层跨后端公共语言，核心字段分四组：
 
 | 类别 | 字段 | 用途 |
 |---|---|---|
-| ragged query | `query_start_loc`、CPU 对应项 | 请求在扁平 query 中的边界 |
-| sequence | `seq_lens`、`max_query_len`、`max_seq_len` | 每请求和批次上界 |
-| paged KV | `block_table_tensor`、`slot_mapping` | 公共 manager 表与写地址；进入 builder 前可映射读表 |
-| batch control | `num_reqs`、`num_actual_tokens`、`causal` | metadata 覆盖规模（可能含 padding）和 mask 语义 |
+| ragged query | `query_start_loc`、`query_start_loc_cpu` | 请求在展平 query 中的边界（设备与主机副本） |
+| sequence | `seq_lens`、`max_query_len`、`max_seq_len` | 每请求可见长度与批次上界 |
+| paged KV | `block_table_tensor`、`slot_mapping` | 当前 group 的读表与写地址（进入 builder 前可转成 kernel 表） |
+| batch control | `num_reqs`、`num_actual_tokens`、`causal` | metadata 覆盖规模（可能含 padding）与掩码语义 |
 
-其余字段支持 encoder/cross attention、DCP、multimodal prefix、R-SWA、ReplaySSM 等功能。
-其中 multimodal prefix 的双向注意力范围，由 `compute_mm_prefix_ranges()`（`vllm/v1/attention/backends/utils.py:78`）
-统一计算（v0.33.0 起由 MRV1 与 MRV2 共用，MRV1 删除后由 GPU 的 `gpu/model_states/default.py` 与 CPU 的 `cpu/model_states/default.py:135` 调用）；
-v0.32.0 里 MRV2 专用的 `gpu/attn_utils.py::compute_mm_prefix_ranges` 已被删除
-（[b3b0bc305](https://github.com/vllm-project/vllm/commit/b3b0bc305)，
-[#56937](https://github.com/vllm-project/vllm/pull/56937)）。
+其余可选字段支撑专门特性，例如 encoder/cross attention（`encoder_seq_lens`）、DCP（`dcp_local_seq_lens`）、
+位置与预填充判断（`positions`、`is_prefilling`、`seq_lens_cpu_upper_bound`）、R-SWA（Reference Sliding Window Attention，
+保留前缀参考区加上最近滑动窗口的注意力，`rswa_prefix_lens`）、Mamba 预填充 checkpoint（`mamba_prefill_checkpoints`），
+以及多模态 PrefixLM（前缀部分允许双向互看、其余部分保持因果掩码的注意力模式）双向范围（`mm_req_doc_ranges`）。
+其中 `mm_req_doc_ranges` 由公共函数 `compute_mm_prefix_ranges()`（`vllm/v1/attention/backends/utils.py`）
+生成：GPU 侧在 `DefaultModelState.add_request()`（`vllm/v1/worker/gpu/model_states/default.py`）中按请求预先
+计算并缓存，在 `prepare_attn()` 中按批次查表组装；CPU 侧则在 `DefaultModelState.prepare_attn()`
+（`vllm/v1/worker/cpu/model_states/default.py`）中直接计算。
 
-```mermaid
-flowchart TD
-    INPUT["prepared input batch"] --> COMMON["CommonAttentionMetadata"]
-    COMMON --> Q["ragged query boundaries"]
-    COMMON --> L["sequence lengths"]
-    COMMON --> P["block table and slot mapping"]
-    COMMON --> F["feature-specific optional fields"]
-```
+**一个极易误读的字段：`num_actual_tokens`。** 不要望文生义把它当成“去掉 padding 的真实 token 数”
+（源码在该字段旁也专门留了重命名 TODO，提示它可能包含 padding）。它的取值由调用方决定：
 
-> **读图方法：** 阅读“`CommonAttentionMetadata`：跨后端的最小公共语言”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
+- 主要构造入口是 GPU 与 CPU 两份同构的 `build_attn_metadata()`（`vllm/v1/worker/gpu/attn_utils.py` 与
+  `vllm/v1/worker/cpu/attn_utils.py`），二者把传入的 `num_tokens` 原样写入 `num_actual_tokens`；
+- GPU 的 `DefaultModelState.prepare_attn()` 在 `CUDAGraphMode.FULL` 时传入 padded 后的
+  `num_reqs_after_padding` 与 `num_tokens_after_padding`，而在 piecewise/eager 模式下传入未 padding 的
+  `num_reqs` 与 `num_tokens`；CPU 没有 CUDA Graph padding，直接传未 padding 值；
+- 除 `build_attn_metadata()` 外，encoder-only 模型状态（`gpu/model_states/encoder_only.py`、
+  `cpu/model_states/encoder_only.py`）直接构造 `CommonAttentionMetadata`，还有若干派生辅助函数
+  （`CommonAttentionMetadata.unpadded()`、`build_doc_range_segments()`、`make_local_attention_virtual_batches()`、
+  `make_kv_sharing_fast_prefill_common_attn_metadata()`）。
 
-`num_actual_tokens` 不是通用的“去 padding token 数”。在本章固定 revision，
-`CommonAttentionMetadata` 声明旁仍保留重命名 TODO（`vllm/v1/attention/backend.py:417`，“可能含 padding，名字有误导性”）。
-主要的构造点是两份同构的 `build_attn_metadata()`：GPU runner 的 `vllm/v1/worker/gpu/attn_utils.py:503`（`CommonAttentionMetadata(` 在 `:578`），
-和 CPU runner 的 `vllm/v1/worker/cpu/attn_utils.py:246`（构造在 `:298`）。它们都把调用方传入的 `num_tokens` 原样写入
-`num_actual_tokens`、`num_reqs` 原样写入 `num_reqs`。GPU 一份的调用方有 `DefaultModelState.prepare_attn`（`gpu/model_states/default.py:221`）、
-`gpu/model_states/encoder_decoder.py:139`、`gpu/model_states/mamba_hybrid.py:344` 以及 speculative decoding 的 speculator 等；
-CPU 一份的调用方是 `cpu/model_states/default.py:145` 与 `cpu/model_states/encoder_decoder.py:124`。
-另有几处**不经过** `build_attn_metadata()` 的构造：encoder-only 模型状态直接构造（`gpu/model_states/encoder_only.py:216`、`cpu/model_states/encoder_only.py:167`，
-用的是 dummy block table 与 dummy slot mapping），以及从已有对象派生新对象的 `CommonAttentionMetadata.unpadded()`（`vllm/v1/attention/backend.py:526`）、
-`make_local_attention_virtual_batches()`（`vllm/v1/attention/backends/utils.py:754`）和 `make_kv_sharing_fast_prefill_common_attn_metadata()`（同文件 `:841`）。
-所以 `build_attn_metadata()` 是主要入口，但不是 `CommonAttentionMetadata` 的唯一构造方式：另有 encoder-only 的直接构造，以及上面几个派生函数。
-
-数值怎么来取决于调用方：GPU 的 `DefaultModelState.prepare_attn`（`vllm/v1/worker/gpu/model_states/default.py:166`）按 CUDA Graph 模式选值：FULL graph 时（`:178`）取 padded 的
-`num_reqs_after_padding` / `num_tokens_after_padding`（`:180-181`），piecewise 与 eager 取未 padding 的 `num_reqs` / `num_tokens`（`:184-185`）；
-CPU 的 `prepare_attn`（`cpu/model_states/default.py:109`）没有 graph padding，直接取 `input_batch.num_reqs` / `input_batch.num_tokens`（`:118-119`）。
-因而这个字段描述的是当前 metadata 覆盖的执行规模（GPU FULL graph 下含 padding），不能用它代替 Scheduler 的
-`total_num_scheduled_tokens` 统计有效工作。
-
-FlashAttention builder 将该值传到自己的 metadata；forward 按它切片 query/output，并不会仅因
-字段名含有 actual 就自动去除全部 padding。真实请求边界还要结合 `query_start_loc`、
-`seq_lens` 与 slot mapping 的无效槽标记理解；不要把后端字段旁“excluding padding”的注释
-提升为所有调用路径的不变量。这里修正文档解释，不修改上游字段名或 TODO。
+因此 `num_actual_tokens` 表示**这份 metadata 覆盖的执行规模**（FULL graph 下含 padding），统计有效调度
+工作量时应看 Scheduler 的 `total_num_scheduled_tokens`，真实请求边界要结合 `query_start_loc`、
+`seq_lens` 和 `PAD_SLOT_ID` 一起判断。
 
 [源码] `vllm/v1/attention/backend.py` - `CommonAttentionMetadata`
 
-[源码] `vllm/v1/worker/gpu/attn_utils.py` - `build_attn_metadata`（`CommonAttentionMetadata(` 构造）
+[源码] `vllm/v1/worker/gpu/attn_utils.py` - `build_attn_metadata`
 
-[源码] `vllm/v1/worker/cpu/attn_utils.py` - `build_attn_metadata`（`CommonAttentionMetadata(` 构造）
+[源码] `vllm/v1/worker/cpu/attn_utils.py` - `build_attn_metadata`
 
-[源码] `vllm/v1/worker/gpu/model_states/default.py` - `DefaultModelState.prepare_attn`
+[源码] `vllm/v1/worker/gpu/model_states/default.py` - `DefaultModelState.add_request`、`prepare_attn`
 
-[源码] `vllm/v1/worker/cpu/model_states/default.py` - `DefaultModelState.prepare_attn`（`:135`，同样调用 `compute_mm_prefix_ranges`）
+[源码] `vllm/v1/worker/cpu/model_states/default.py` - `DefaultModelState.prepare_attn`
 
-[源码] `vllm/v1/attention/backends/flash_attn.py` - `FlashAttentionMetadataBuilder.build`、
-`FlashAttentionImpl.forward`
+[源码] `vllm/v1/attention/backends/utils.py` - `compute_mm_prefix_ranges`、`build_doc_range_segments`
 
 ### 6.10.1 Common 不等于最终 kernel 参数
 
-每个 backend 的 metadata builder 把公共字段转换为自己的 metadata，可能增加 scheduler
-metadata、DCP 长度、graph 持久 buffer 或专用 mask。v0.32.0 已移除 cascade attention，
-不应再画出其公共前缀/后缀分支：
+`CommonAttentionMetadata` 只负责把 Model Runner 与具体 kernel 解耦。每个 backend 的 metadata builder
+都会把它翻译成自己专用的 metadata（补充 AOT scheduler metadata——即 Ahead-of-Time 预计算的分块调度表，供 FA3 等 kernel 跳过运行期负载均衡计算——以及 DCP 局部长度、graph 持久缓冲或自定义 mask）：
 
 ```mermaid
 flowchart LR
-    C["CommonAttentionMetadata"] --> B1["FlashAttention builder"]
-    C --> B2["FlashInfer builder"]
-    C --> B3["Triton builder"]
+    C["CommonAttentionMetadata (shared per KV group)"] --> B1["FlashAttentionMetadataBuilder"]
+    C --> B2["FlashInferMetadataBuilder"]
+    C --> B3["TritonMetadataBuilder"]
     B1 --> M1["FlashAttentionMetadata"]
-    B2 --> M2["backend-specific metadata"]
-    B3 --> M3["backend-specific metadata"]
+    B2 --> M2["FlashInferMetadata"]
+    B3 --> M3["TritonAttentionMetadata"]
 ```
 
-> **读图方法：** 这张图用于压缩“Common 不等于最终 kernel 参数”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
-
-这层转换隔离了 Model Runner 与具体 kernel。Model Runner 不应为每种 backend 拼一套完全不同
-的输入；backend 也不应重新推断 Scheduler 已经明确给出的请求边界和地址。
+> **读图方法：** 左侧是 Model Runner 产出的统一数据结构，中间是各 backend 自己的翻译器（builder），
+> 右侧是真正送进 `AttentionImpl.forward()` 的后端专用 metadata。这层隔离让 Model Runner 不必为每种
+> kernel 各自拼装输入。
 
 ## 6.11 Model Runner 构造 metadata 的真实顺序
 
-把前面各节连起来，当前执行准备大致按以下顺序发生：
+把 6.5–6.10 节连成一条线，一次 step 中准备 attention 元数据的完整调用链如下：
 
 ```mermaid
 sequenceDiagram
     participant S as SchedulerOutput
     participant R as Model Runner
     participant T as BlockTables
-    participant C as Common Metadata
+    participant C as CommonAttentionMetadata
     participant G as AttentionGroup
-    participant B as Backend Builder
-    participant F as Forward Context
-    S->>R: request order, token counts, block IDs
-    R->>T: update persistent request rows
-    T-->>R: gathered batch block tables
-    T-->>R: per-token slot mappings
-    R->>C: build ragged and paged fields
-    R->>G: common metadata
-    G->>G: map manager table to kernel table if needed
-    G->>B: build backend metadata
-    B-->>R: backend metadata
-    R->>F: metadata shared by layer names
+    participant B as MetadataBuilder
+    participant F as ForwardContext
+    S->>R: request order, token counts, new block IDs
+    R->>T: append_block_ids & apply_staged_writes
+    R->>T: gather_block_tables(idx_mapping, num_computed_tokens)
+    T-->>R: batch block tables (manager coords)
+    R->>T: compute_slot_mappings(idx_mapping, query_start_loc, positions)
+    T-->>R: per-token slot_mappings
+    R->>C: construct CommonAttentionMetadata per KV group
+    R->>G: build_metadata(common_attn_metadata)
+    G->>G: map manager table -> kernel table (if needed)
+    G->>B: build(...)
+    B-->>R: backend-specific AttentionMetadata
+    R->>F: bind metadata & slot_mapping by layer_name
 ```
 
-> **读图方法：** 这是“Model Runner 构造 metadata 的真实顺序”的时序图。先从左到右确认参与者分别负责什么，再从上到下追踪消息；第一遍只看正常路径，第二遍再看返回、异步消息和失败分支。
+> **读图方法：** 从上向下追踪一次 step 的数据接力：先落盘并 gather block table，再算 `slot_mapping`，
+> 再装进 `CommonAttentionMetadata`，经过 `AttentionGroup`（必要时做 kernel 块表映射）交给各 backend
+> builder，最后按层名挂进 `ForwardContext` 供模型各层消费。
 
-MRV2 `prepare_attn()` 先用 `idx_mapping` gather block tables（v0.33.0 起同时传入
-`num_computed_tokens`，让滑窗 group 的窗口外表项变成 null block，见 6.6.4），再以
-`query_start_loc` 和 `positions` 计算所有 cache group 的 slot mappings（`vllm/v1/worker/gpu/model_runner.py:1665`）。
-CPU runner 的顺序相同：先用 `CPUBlockTables` gather 与算 slot mapping（`vllm/v1/worker/cpu/standalone_model_runner.py:910`、`:915`，见 6.6.2），再由 `prepare_attn()` 调 CPU 版 `build_attn_metadata()`。
-
-随后 Model Runner 创建 `CommonAttentionMetadata`，核心赋值关系是：
+GPU Model Runner 的 `prepare_attn()`（`vllm/v1/worker/gpu/model_runner.py`）先调用
+`self.block_tables.gather_block_tables()`（传入 `idx_mapping`、`num_reqs_padded` 和
+`num_computed_tokens`），再调用 `self.block_tables.compute_slot_mappings()`；CPU runner
+（`vllm/v1/worker/cpu/standalone_model_runner.py`）按完全相同的顺序调用 `CPUBlockTables`。随后
+`DefaultModelState.prepare_attn()` 把结果送进 `build_attn_metadata()`，核心字段映射一目了然：
 
 ```text
-query_start_loc   <- prepared ragged batch boundaries
-seq_lens          <- computed tokens + scheduled tokens
-block_table       <- current cache group's gathered block table
-slot_mapping      <- current cache group's token write destinations
-max_query_len     <- batch query upper bound
-max_seq_len       <- batch context upper bound
+query_start_loc  <- 本轮 ragged batch 边界
+seq_lens         <- num_computed_tokens + query_len（即 6.8 节的 S_r）
+block_table      <- 当前 KV cache group gather 出的块表
+slot_mapping     <- 当前 KV cache group 的逐 token 写槽位
+max_query_len    <- 批次最大 query 长度
+max_seq_len      <- 批次最大上下文长度（capture 时取 max_model_len）
 ```
 
-其中 `seq_lens` 就是 6.8 节的 $S_r=N_{\mathrm{ctx},r}+N_{q,r}$（`num_computed_tokens + query_len`），不是单独的另一个量。
-
-每个 KV cache group 可能拥有不同 block table、slot mapping 或 attention group。Model Runner
-按 group 组织 common metadata，经 `AttentionGroup.build_metadata()` 转换读表后再调用
-builder。多个 group 的 spec 与 builder 类型相同、builder 支持 `update_block_table()`（`vllm/v1/attention/backend.py:708`）
-时可以复用已构造的 metadata；MRV2 的 `build_attn_metadata()` 把这个复用分支明确限定在 `MambaSpec`
-（`attn_utils.py:603-608`：`supports_update_block_table and isinstance(kv_cache_spec, MambaSpec)`；CPU 版 `cpu/attn_utils.py:321-325` 条件相同），其他 spec 每个 attention group
-独立构造。MRV1 里曾有更宽的复用条件，随 #63373 删除，不需要再对照。
-
-[源码] `vllm/v1/worker/gpu/attn_utils.py` - `build_attn_metadata`
+在 `build_attn_metadata()` 的逐 group 循环里，如果多个 KV cache group 属于同一 `MambaSpec`、使用同一
+builder 类型、builder 声明了 `supports_update_block_table=True` 且没有附带 `mamba_prefill_checkpoints`，
+后续 group 会直接复用第一个 group 构造好的 metadata，只调用 `builder.update_block_table()` 替换
+`block_table` 与 `slot_mapping`；注意即使 `FlashAttentionMetadataBuilder` 也声明了
+`supports_update_block_table = True`，`build_attn_metadata()` 仍以 `isinstance(kv_cache_spec, MambaSpec)`
+做了显式门控，因此普通 attention 等其他 spec 仍各自经 `AttentionGroup` 独立构造：
 
 ```mermaid
 flowchart TD
-    C["CommonAttentionMetadata per KV group"] --> K{"Mamba spec and builder supports update_block_table?"}
-    K -->|"no"| B["AttentionGroup.build_metadata (at capture: build_metadata_for_cudagraph_capture): map kernel table, call builder"]
-    K -->|"yes, first group with this key"| B
-    K -->|"yes, key already in cached_metadata"| U["builder.update_block_table on cached metadata"]
-    B --> CACHE["store in cached_metadata[reuse_key] if Mamba"]
-    CACHE --> L["share metadata across layer names"]
+    C["CommonAttentionMetadata for KV group i"] --> K{"MambaSpec & supports_update_block_table & no prefill checkpoints?"}
+    K -->|"no"| B["AttentionGroup.build_metadata (or build_metadata_for_cudagraph_capture)"]
+    K -->|"yes, first group with (spec, builder_cls)"| B
+    K -->|"yes, reuse_key already cached"| U["builder.update_block_table(cached, block_table, slot_mapping)"]
+    B --> CACHE["cache metadata under reuse_key if Mamba"]
+    CACHE --> L["assign metadata to all layer_names in group"]
     U --> L
 ```
 
-> **读图方法：** 这张图只画 MRV2 `build_attn_metadata()` 的循环体，每个 KV cache group 走一遍。先看菱形：只有 Mamba spec 且 builder 支持 `update_block_table` 才可能复用；第一次遇到某个 `(spec, builder 类型)` 组合时走“正常 build”并把结果存进 `cached_metadata`，之后同组合的 group 直接在缓存的 metadata 上只替换 block table 与 slot mapping。其余 spec 永远走正常 build。
+> **读图方法：** 这张图展示 `build_attn_metadata()` 每次循环的分支判断（GPU 与 CPU 两份实现复用条件一致）。
+> 只有 Mamba 满足菱形全部三个条件时才会走右侧复用快速路径；普通 attention 层总是走左侧 `AttentionGroup`
+> 的正常 build 路径。
 
-**设计含义：** metadata build 位于每轮热路径。任何隐式 CPU-GPU 同步、临时 tensor 分配或过多
-Python 分支都可能影响 decode 延迟。因此源码中的持久 buffer、device-side 长度和 update 快速
-路径不是“工程杂项”，而是 attention 性能接口的一部分。
+**设计含义：** metadata 构造位于每轮热路径上。持久 buffer、设备端长度计算和复用快速路径都不是零碎技巧，
+而是避免热路径出现隐式 CPU-GPU 同步和临时内存分配的关键设计。
+
+[源码] `vllm/v1/worker/gpu/model_runner.py` - `GPUModelRunner.prepare_attn`
+
+[源码] `vllm/v1/worker/gpu/attn_utils.py` - `build_attn_metadata`
+
+[源码] `vllm/v1/worker/cpu/standalone_model_runner.py` - `prepare_attn`
 
 ## 6.12 `Attention` 层：模型代码与 backend 的稳定边界
 
-模型定义通常只需要构造统一的 `Attention` 层，而不直接依赖某个 kernel。这个类的公开职责在
-docstring 中写得很直接：
+模型定义代码只和统一的 `Attention` 类（`vllm/model_executor/layers/attention/attention.py`）打交道，
+不直接写死任何具体 kernel。这个类只负责三件事：
 
-1. 保存输入 K/V 到 KV cache；
+1. 将本轮输入的 K/V 存入 KV cache；
 2. 执行 MHA、MQA 或 GQA attention；
 3. 返回输出 tensor。
 
 ### 6.12.1 初始化时选择，而不是每个 token 重选
 
-若模型没有注入 `attn_backend`，`Attention.__init__()` 调用 `get_attn_backend()`，传入 head
-size、默认 activation dtype、KV dtype、sink、multimodal prefix、per-head quant scale、
-attention type 和 sliding-window 信号。得到的是 backend class，再通过 `get_impl_cls()` 创建
-具体 implementation。
+模型初始化构造 `Attention` 时，若调用方未显式注入 `attn_backend`，`Attention.__init__()` 会调用
+`get_attn_backend()`，把 `head_size`、默认激活 dtype、`kv_cache_dtype`、是否带 sink、是否开启
+multimodal prefix、是否使用 per-head quant scale、`attn_type` 和是否带 sliding window 传给选择器。
+选择器返回一个 `AttentionBackend` 类，随后再通过 `get_impl_cls()` 创建该层的 `self.impl` 实例。
 
-```mermaid
-flowchart LR
-    MODEL["model constructs Attention"] --> FEATURES["head size, dtype, KV dtype, features"]
-    FEATURES --> SELECT["get attn backend"]
-    SELECT --> BACKEND["AttentionBackend class"]
-    BACKEND --> IMPLCLS["get impl class"]
-    IMPLCLS --> IMPL["layer-specific implementation instance"]
-```
-
-> **读图方法：** 这张图用于压缩“初始化时选择，而不是每个 token 重选”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
-
-这发生在模型初始化阶段，不是在每个 decode token 上重新跑候选选择。随后层按 `prefix` 注册到
-`compilation_config.static_forward_context`，KV cache 先放一个 placeholder，实际设备缓存由
-后续 bind 流程接入。
+这一步只在模型加载时执行一次，不会在每个 decode token 上重跑。同时，层按 `prefix` 注册到
+`compilation_config.static_forward_context`，初始 `self.kv_cache` 只是一个空 placeholder，真正的
+设备缓存张量在 KV cache 初始化阶段由 `bind_kv_cache()` 绑定进来。
 
 ### 6.12.2 Forward 为什么没有 `attn_metadata` 参数
 
-模型层的 `forward(query,key,value)` 接口保持接近普通神经网络层；attention metadata 由
-Model Runner 在 `execute_model` 的 forward context 中设置。统一 custom op 根据 layer name
-找到：
-
-```text
-backend-specific attention metadata
-Attention layer instance
-bound KV cache tensor
-layer/group slot mapping
-```
+模型代码调用 `attn(query, key, value)` 时不需要把各种服务期状态一路层层透传。Model Runner 在
+`execute_model` 外层建立 `ForwardContext`，统一 custom op 再通过 `get_attention_context(layer_name)`
+按层名取回四样东西：本层的 `attn_metadata`、`Attention` 实例、已绑定的 `kv_cache` 和该层的 `slot_mapping`。
 
 ```mermaid
 flowchart TD
-    FC["forward context"] --> M["metadata by layer name"]
-    FC --> L["no-compile layer registry"]
-    FC --> S["slot mapping by layer name"]
-    L --> K["bound KV cache"]
-    M --> OP["unified attention op"]
+    FC["ForwardContext"] --> M["attn_metadata[layer_name]"]
+    FC --> L["no_compile_layers[layer_name]"]
+    FC --> S["slot_mapping[layer_name]"]
+    L --> K["attn_layer.kv_cache"]
+    M --> OP["unified_kv_cache_update / unified_attention_with_output"]
     S --> OP
     K --> OP
 ```
 
-> **读图方法：** 这是“Forward 为什么没有 `attn_metadata` 参数”的流程图。先从上向下只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
-
-这种设计让模型签名不必携带大量服务状态，也让编译器看到一个稳定的 attention 边界。代价是
-阅读调用链时不能只跟 Python 形参，必须同时跟 forward context。
+> **读图方法：** 从顶部的 `ForwardContext` 向下看，模型层只传一个 `layer_name`，custom op 在运行时按名
+> 取出四项上下文。这样做让模型定义保持干净，也让 `torch.compile` 看到稳定的 opaque op（对编译器不透明的黑盒算子，不被拆开重排）边界；但读源码时
+> 不能只顺着 Python 形参找，必须连着 `ForwardContext` 一起追。
 
 ### 6.12.3 Q/K/V 形状在 custom op 外完成
 
-`Attention.forward()` 把扁平投影结果 reshape 为：
+`Attention.forward()` 先在 custom op 外部把输入 reshape 成三维，并预分配 `output`：
 
 ```text
-Q: [num_tokens, num_query_heads, head_size]
-K: [num_tokens, num_kv_heads, head_size]
-V: [num_tokens, num_kv_heads, head_size_v]
+Q:      [num_tokens, num_heads, head_size]
+K:      [num_tokens, num_kv_heads, head_size]
+V:      [num_tokens, num_kv_heads, head_size_v]
+output: [num_tokens, num_heads, head_size_v]
 ```
 
-输出预先分配为 `[num_tokens, num_query_heads, head_size_v]`。源码注释说明 reshape 放在 custom
-op 外，是为了减少非 CUDA Graph 区域的 CPU overhead。
+如果启用了 FP8/NVFP4 查询量化且 backend 支持预量化输入，这里也会先做 `self.query_quant`。把 reshape
+放在 custom op 之外，是为了让 `torch.compile` 能够吸收这些视图操作，减少非 CUDA Graph 区域的 Python
+调度开销。
+
+[源码] `vllm/model_executor/layers/attention/attention.py` - `Attention.__init__`、`Attention.forward`、`get_attention_context`
 
 ## 6.13 两类 backend：KV 写入是否包含在 forward 中
 
-`AttentionBackend.forward_includes_kv_cache_update` 默认是 `True`。若 backend 自己的 forward
-同时写新 K/V 和做 attention，统一层只调用 attention op。若值为 `False`，统一层先调用
-`unified_kv_cache_update()`，再调用 `unified_attention_with_output()`。
+不同 backend 对“什么时候写新 K/V”有两种组织方式，由类属性
+`AttentionBackend.forward_includes_kv_cache_update`（默认 `True`）区分：
+
+- **`True`：** backend 自己的 `impl.forward()` 内部顺带完成新 K/V 写入与 attention 计算，统一层只需
+  调一次 `unified_attention_with_output()`。
+- **`False`：** 写和算拆成两步——统一层先调 `unified_kv_cache_update()`（内部调 `impl.do_kv_cache_update()`），
+  再调 `unified_attention_with_output()`（内部调 `impl.forward()`）。
+
+拆成两步时，`unified_kv_cache_update()` 会返回一个零元素张量 `kv_cache_dummy_dep` 并作为输入传给
+`unified_attention_with_output()`。它不携带任何业务数值，纯粹是给 `torch.compile` 建立显式数据依赖，
+防止编译器把“读 KV cache”重排到“写新 K/V”之前：
 
 ```mermaid
 flowchart TD
-    F["Attention forward"] --> INC{"backend forward includes KV update?"}
-    INC -->|"yes"| A["one backend attention call"]
-    INC -->|"no"| W["unified KV cache update"]
-    W --> D["dummy tensor dependency"]
-    D --> A2["unified attention with output"]
+    F["Attention.forward"] --> INC{"forward_includes_kv_cache_update?"}
+    INC -->|"True"| A1["unified_attention_with_output (write + read inside impl)"]
+    INC -->|"False (and not KV-sharing / key,value given)"| W["unified_kv_cache_update -> impl.do_kv_cache_update"]
+    W -->|"returns kv_cache_dummy_dep (blocks compiler reorder)"| A2["unified_attention_with_output -> impl.forward"]
 ```
 
-> **读图方法：** 阅读“两类 backend：KV 写入是否包含在 forward 中”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 从顶部的布尔开关分叉：左路一次调用搞定，右路分“先写后读”两步，中间箭头上的
+> `kv_cache_dummy_dep` 就是阻止编译器把读提前到写之前的护栏。如果当前层共享前面层的 KV cache
+> （`kv_sharing_target_layer_name` 非空）或者 `key`/`value` 为 `None`，右路会自动跳过重复写入。
 
-这两个 op 之间传递一个零元素 dummy tensor。它不承载业务数据，而是显式表达副作用顺序，防止
-`torch.compile` 把“读 cache”重排到“写新 K/V”之前。
+**融合 op 绕过独立写入（bypass 契约）：** 部分模型在进入 `Attention.forward()` 之前就已经用融合算子
+（例如 QK-norm + RoPE + KV insert）把新 KV 写进缓存，避免在 attention 层重复落盘。框架提供一对显式标志，
+且在 NVIDIA 与 AMD 两条路径上的配合方式略有分工：
 
-```mermaid
-flowchart LR
-    W["scatter new K/V"] --> DEP["data dependency token"]
-    DEP --> R["read paged K/V for attention"]
-    BAD["compiler reorder"]:::warn -. "prevented" .-> DEP
-    classDef warn fill:#fff4d6,stroke:#9a6700,color:#24292f
-```
+- `AttentionBackend.supports_kv_cache_update_bypass`（默认 `False`）声明 backend 的 `forward()` 是否允许
+  跳过内部/独立写入运行，目前 `FlashAttentionBackend`、`FlashInferBackend` 以及未开启 shuffle KV 布局
+  时的 `AiterFlashAttentionBackend` 声明为 `True`；
+- `Attention.kv_cache_update_bypass`（默认 `False`）用于向需要显式开关的后端声明旁路：AMD 模型层
+  （如 `vllm/models/muse_spark/amd/model.py` 与 `vllm/models/beam/amd/attention.py`）在经
+  `supports_fused_kv_insert()` 等条件校验后把 `self.attn.kv_cache_update_bypass` 置为 `True`
+  （供 `vllm/v1/attention/backends/rocm_aiter_fa.py` 跳过缓存写入）；而 NVIDIA 的 `muse_spark` 模型层
+  （`vllm/models/muse_spark/nvidia/model.py`）在融合写入后直接以 `key=None, value=None` 调用
+  `self.attn(...)`，由统一层自然跳过 `unified_kv_cache_update()`。
 
-> **读图方法：** 这张图用于压缩“两类 backend：KV 写入是否包含在 forward 中”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+[源码] `vllm/model_executor/layers/attention/attention.py` - `unified_kv_cache_update`、`unified_attention_with_output`
 
-若 layer 共享前面某层的 KV cache，或 K/V 不存在，则跳过重复写入。具体更新调用
-implementation 的 `do_kv_cache_update()`，并传入当前 layer、K、V、KV tensor 与 layer slot
-mapping。
-
-**第三种情形：模型自己的融合 op 已经写好 KV。** v0.33.0 新增一对标志：
-`AttentionBackend.supports_kv_cache_update_bypass`（默认 `False`，`vllm/v1/attention/backend.py:72`）
-声明 backend 的 forward 能否在 key/value 省略时运行；`Attention.kv_cache_update_bypass`
-（默认 `False`，`vllm/model_executor/layers/attention/attention.py:478`）由模型设置，表示“我已在调用 attention 之前把 KV
-写进 cache，随后以 `key=None` 调用”。v0.33.0 里声明为 `True` 的 backend 有：`FlashAttentionBackend`
-（`vllm/v1/attention/backends/flash_attn.py:281`）、`FlashInferBackend`（`vllm/v1/attention/backends/flashinfer.py:557`）；ROCm AITER FlashAttention 仅在未启用 shuffle KV 布局时为 `True`，
-因为外部写入者产出的是 packed 布局。这两个标志只对 `forward_includes_kv_cache_update=False` 的 backend 有意义，
-并且要看使用方怎样判定：Muse Spark 的融合 QK-norm+RoPE+KV 插入路径
-（`vllm/models/muse_spark/common/ops/fused_qk_norm_rope_kv.py`）只在 `decode_context_parallel_size<=1`、
-backend `forward_includes_kv_cache_update=False` 且 `supports_kv_cache_update_bypass=True`、层不共享 KV、KV dtype 受支持时启用。它不改变上面两种统一层路径的判定，
-只是让“KV 已被别的 op 写好”这种情形有了显式契约。框架部分的上游提交是
-[6ab6bff1b](https://github.com/vllm-project/vllm/commit/6ab6bff1b)
-（[#62622](https://github.com/vllm-project/vllm/pull/62622)），`FlashAttentionBackend` 的 `True` 取值来自
-[0f6b26191](https://github.com/vllm-project/vllm/commit/0f6b26191)
-（[#61879](https://github.com/vllm-project/vllm/pull/61879)）。
-
-[源码] `vllm/v1/attention/backend.py` - `AttentionBackend.supports_kv_cache_update_bypass`
-
-[源码] `vllm/model_executor/layers/attention/attention.py` - `Attention.__init__`
+[源码] `vllm/v1/attention/backend.py` - `AttentionBackend.forward_includes_kv_cache_update`、`supports_kv_cache_update_bypass`
 
 ## 6.14 Backend 契约：四个对象各做什么
 
-> **本节先看：** 本节要回答：**Backend 契约：四个对象各做什么**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+读 vLLM 任何一个 attention backend 的源码，都会反复遇到四个类。先记住它们各自的分工，看代码就不会
+把“配置阶段”和“每轮执行阶段”混成一团。
 
 ### 6.14.1 `AttentionBackend`
 
-这是类级能力描述与工厂入口：
+类级能力清单与工厂入口，不保存某个具体层的权重或批次数据：
 
-- backend 名称；
-- implementation class；
-- metadata builder class；
-- 支持的 dtype、KV dtype、head size、kernel block size；
-- sliding window、non-causal、sink、MLA、sparse、PCP/DCP 等能力；
-- cache spec/layout 偏好与组合校验。
-
-> **已在本书基线中、未在正文展开的变化：** 以下提交都是本书基线 `05caae03` 的祖先（且都不在 v0.33.0 `4ba787ec` 中）；本章正文对它们尚未展开，仍按 v0.33.0 时代的写法叙述（Model Runner V1 删除除外）。条目里 `@` 后的短 SHA 是各提交当时的版本，行号不是 `05caae03` 上的行号。区间为 vLLM main 2026-10-29～10-30（UTC，`36d4ef654..2eae56c4b`，不含起点）。
-> - [a6c3635e3](https://github.com/vllm-project/vllm/commit/a6c3635e3660f6343c14e2158c7ab44c62be88b9)（[#64064](https://github.com/vllm-project/vllm/pull/64064)）：新增 `AttentionBackend.supports_head_size_v`，默认要求 V=K（`vllm/v1/attention/backend.py` L109–L112）；`RocmAiterUnifiedAttentionBackend` 允许 `head_size_v <= head_size`（`rocm_aiter_unified_attn.py` L90–L94），从而 MiMo-V2.6 可用 ROCm AITER unified attention。`csrc/cache_kernels.cu` 新增 `reshape_and_cache_flash_kernel_asym`（L428），仅当 `v_head_size != head_size` 时由 `reshape_and_cache_flash` 使用（dispatch L993–L1014）；K/V 须共享 head stride / page stride / block geometry，对称 kernel 路径不变。
+- 给出名称、`get_impl_cls()` 和 `get_builder_cls()`；
+- 声明支持的 activation dtype、KV dtype、head size（含 `supports_head_size_v(head_size, head_size_v)`：
+  默认要求 `head_size_v == head_size`，而 `FlashAttentionDiffKVBackend`、`TritonAttentionDiffKVBackend`
+  以及允许 `head_size_v <= head_size` 的 `RocmAiterUnifiedAttentionBackend` 等可支持不对称 K/V 维度；
+  底层 `reshape_and_cache_flash` 会在 `v_head_size != head_size` 时自动分派到
+  `reshape_and_cache_flash_kernel_asym`）与 kernel block size；
+- 声明 sliding window、non-causal、sink、MLA、sparse、HiSparse、R-SWA、PCP/DCP 等特性支持及组合校验。
 
 ### 6.14.2 `AttentionMetadataBuilder`
 
-builder 绑定一个 KV cache spec、若干 layer name、vLLM config 和 device。它把 common metadata
-变成 backend metadata，并声明：
+绑定一个 KV cache spec、对应层名列表、配置和设备，负责把 `CommonAttentionMetadata` 翻译成该 backend
+的每批 metadata，并声明运行期行为特性：
 
-- CUDA Graph 支持等级；
-- 是否需要重排 batch；
-- 是否支持只更新 block table；
-- 是否能在 draft decode 中原地更新 metadata；
-- 是否需要 block table width。
+- CUDA Graph 支持等级（`AttentionCGSupport`：`ALWAYS`、`UNIFORM_BATCH`、`UNIFORM_SINGLE_TOKEN_DECODE`、`NEVER`）；
+- 是否需要按 query 长度重排 batch（`reorder_batch_threshold`）；
+- 是否支持 `update_block_table()` 快速复用；
+- 是否支持在 draft decode CUDA Graph 内原地刷新 metadata（`supports_draft_decode_metadata_update`）；
+- 构造时是否需要传入 `block_table_width`。
 
 ### 6.14.3 `AttentionMetadata`
 
-它是具体 backend forward 的每批控制数据。不同 backend 字段不同，不应假定都叫同样的名字或
-拥有同样的 CPU/GPU 表示。
+具体 backend 某一次 forward 使用的批次控制数据。不同 backend 的字段名、CPU/GPU 副本与辅助缓冲各不相同，
+不能假定所有 backend 的 metadata 长得一样。
 
 ### 6.14.4 `AttentionImpl`
 
-它是每层实例，保存 head 数、head size、scale、window、KV dtype、quant scale 等层级参数，
-并实现实际 forward。backend class 描述“这个家族能否运行”，impl 描述“这个层怎样运行”。
+每层一个实例，保存 `num_heads`、`head_size`、`scale`、`sliding_window`、`kv_cache_dtype` 等层级参数，
+并实现 `forward()`（以及在 `forward_includes_kv_cache_update=False` 时实现 `do_kv_cache_update()`）。
+一句话区分：`AttentionBackend` 回答“这类实现能不能跑”，`AttentionImpl` 回答“这一层怎么跑”。
 
 ```mermaid
 flowchart TB
-    BE["AttentionBackend: capabilities and factories"] --> BU["MetadataBuilder: per-batch translation"]
-    BE --> IM["AttentionImpl: per-layer execution"]
-    BU --> MD["AttentionMetadata: current batch"]
+    BE["AttentionBackend (class-level capabilities & factory)"] --> BU["AttentionMetadataBuilder (per-group, per-batch translation)"]
+    BE --> IM["AttentionImpl (per-layer execution)"]
+    COMMON["CommonAttentionMetadata"] --> BU
+    BU --> MD["AttentionMetadata (backend-specific batch data)"]
     MD --> IM
-    LAYER["Attention layer parameters"] --> IM
+    LAYER["Attention layer params & kv_cache"] --> IM
 ```
 
-> **读图方法：** 这是“`AttentionImpl`”的流程图。先从上向下只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 上方 `AttentionBackend` 像工厂，分别产出左路的 `AttentionMetadataBuilder`（每步把公共
+> metadata 翻译成后端专用 metadata）和右路的 `AttentionImpl`（绑定每一层自己的参数和 KV cache）。
+> 两条线在底部 `AttentionImpl` 汇合，完成这一层这一步的 attention 计算。
 
-把这四者分开后，新增 backend 的问题会清晰很多：它不是只写一个 kernel，还要定义能力校验、
-cache layout、metadata 构造、graph 行为和统一层接入。
+[源码] `vllm/v1/attention/backend.py` - `AttentionBackend`、`AttentionCGSupport`、`AttentionMetadataBuilder`、`AttentionMetadata`、`AttentionImplBase`、`AttentionImpl`
 
 ## 6.15 Backend 自动选择：排序后逐个证明可用
 
-> **本节先看：** 本节要回答：**Backend 自动选择：排序后逐个证明可用**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+很多新手以为“在 NVIDIA GPU 上默认一定跑 FlashAttention”。其实 vLLM 的自动选择是**按硬件与配置排出
+候选优先级，再逐个跑完整能力校验**。
 
 ### 6.15.1 选择配置从哪里来
 
-`AttentionSelectorConfig` 汇总：
+`get_attn_backend()`（`vllm/v1/attention/selector.py`）先收集当前层与全局配置，组装成不可变的
+`AttentionSelectorConfig`（用作缓存键）：
 
 ```text
 head_size, dtype, kv_cache_dtype, user-specified block_size
-use_mla, has_sink, use_sparse, use_mm_prefix
-use_per_head_quant_scales, attention_type, sliding_window
-use_non_causal, batch_invariant, KV connector
-PCP, DCP, adaptive verification, R-SWA
+use_mla, has_sink, use_sparse, use_mm_prefix, use_per_head_quant_scales
+attn_type, has_sliding_window, use_non_causal, use_batch_invariant
+use_kv_connector, use_pcp, use_adaptive_verification, use_dcp, use_rswa, use_hisparse
 ```
 
-只有用户显式指定 block size 时，selector 才把它作为硬约束传入；自动 block size 不应过早
-排除一个本可选择并给出 preferred size 的 backend。
+注意 `block_size`：只有用户显式传了 `--block-size`（`user_specified_block_size=True`）时，才会把它作为
+硬约束传入 selector；默认自动模式下传 `None`，避免过早淘汰本可以自行给出 `get_preferred_block_size()`
+的高优先级 backend。
 
 ### 6.15.2 Per-kind override 优先于全局 backend
 
-当前 attention config 可按 `KVCacheSpecKind` 设置 backend，例如 full attention 与 sliding
-window group 使用不同实现。选择顺序是：
-
-```mermaid
-flowchart TD
-    KIND["derive cache kind from MLA, window, attention type"] --> MAP{"backend per kind contains it?"}
-    MAP -->|"yes"| PK["use per-kind backend"]
-    MAP -->|"no"| GLOBAL["fall back to global backend"]
-    PK --> PLATFORM["platform validation"]
-    GLOBAL --> PLATFORM
-```
-
-> **读图方法：** 阅读“Per-kind override 优先于全局 backend”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
-
-这比“整个模型只有一个 backend”更准确，也解释了 hybrid KV 模型为什么会出现多个 attention
-group 和 builder。
+hybrid 模型往往既有 full attention 层又有 sliding window 层。`AttentionConfig.backend_per_kind` 允许按
+`KVCacheSpecKind` 分别指定 backend：selector 先由 `get_attn_spec_kind()` 根据 `use_mla`、
+`has_sliding_window` 与 `attn_type` 推导出 cache kind，命中 `backend_per_kind` 就优先使用它，否则回退
+到全局 `attention_config.backend`（为空则进入自动选择）。
 
 ### 6.15.3 显式选择是严格校验
 
-若用户显式选择 backend，CUDA platform 只验证这个候选。导入失败或任何能力不兼容都会抛出
-错误，不会静默换成另一个实现。这使部署配置具有可预测性。
+如果用户显式指定了某个 backend（全局或 per-kind），CUDA 平台的 `CudaPlatform.get_attn_backend_cls()`
+**只验证这一个候选**：无论是 `ImportError`/`OSError` 还是任何能力不兼容，都会直接抛出 `ValueError`
+并列出原因，绝不静默切换成别的 backend。这样线上配置始终可预测。
 
 ### 6.15.4 自动选择是有序候选过滤
 
-未显式选择时，platform 先生成按设备和 attention 类型排序的候选，再逐个调用
-`validate_configuration()`。每个无效 backend 都保留 rejection reasons，最后选择 priority
-数字最小的有效候选；全部无效则把原因汇总到异常。
+未显式指定时，`CudaPlatform.get_valid_backends()` 按 `_get_backend_priorities()` 生成当前架构和场景的
+有序候选列表，逐个调用 `validate_configuration()`，收集每个无效候选的拒绝原因，最后取 priority 数字
+最小的有效候选；全部无效则汇总所有原因抛错。若用户只指定了 `--block-size` 而导致更高优先级候选仅因
+block size 被排除，还会打印一条警告提示。
 
 ```mermaid
 flowchart TD
-    LIST["platform ordered candidates"] --> C0["candidate priority 0"]
-    C0 --> V0{"validate configuration"}
-    V0 -->|"valid"| KEEP0["keep candidate"]
-    V0 -->|"invalid"| REASON0["record reasons"]
-    LIST --> C1["candidate priority 1"]
-    C1 --> V1{"validate configuration"}
-    V1 -->|"valid"| KEEP1["keep candidate"]
-    V1 -->|"invalid"| REASON1["record reasons"]
-    KEEP0 --> MIN["choose best valid priority"]
-    KEEP1 --> MIN
+    KIND["get_attn_spec_kind -> backend_per_kind or global"] --> EXP{"explicit backend set?"}
+    EXP -->|"yes"| STRICT["validate only selected backend (error on failure)"]
+    EXP -->|"no (auto)"| PRIO["_get_backend_priorities (ordered list)"]
+    PRIO --> LOOP["for each candidate: validate_configuration()"]
+    LOOP -->|"valid"| KEEP["add to valid candidates"]
+    LOOP -->|"invalid / import error"| REJ["record rejection reasons"]
+    KEEP --> PICK["pick lowest priority index (or raise with all reasons)"]
 ```
 
-> **读图方法：** 这张图用于压缩“自动选择是有序候选过滤”的整体关系。先从上向下找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 先看顶部菱形区分“显式指定”与“自动选择”：左路严格校验、绝不回退；右路先把所有平台候选过
+> 一遍 `validate_configuration()` 并记下淘汰理由，最后从留下的候选里取优先级最高（编号最小）的那一个。
 
-当前普通非 MLA CUDA 候选并非永远同序：major 10 且 causal 时通常先 FlashInfer，
-但 `use_mm_prefix=True` 会把 `TRITON_FLASHINFER` 放在它之前；major 9 的其他普通路径
-在 mm-prefix 开启时优先插入 `TRITON_FLASH_ATTN`，再尝试 FlashAttention 等候选。
-没有 mm-prefix 的这些路径保留原排序；MLA 又按架构、KV dtype、head 数和 head size
-采用另一张候选表：例如 v0.33.0 的 major 10、sparse MLA、BF16 KV 且 head 数不超过 16 的分支，
-把 `FLASH_ATTN_MLA_SPARSE_FA4` 排在 `FLASHINFER_MLA_SPARSE` 与 `FLASHMLA_SPARSE` 之前
-（[31e90ac37](https://github.com/vllm-project/vllm/commit/31e90ac37)，
-[#55866](https://github.com/vllm-project/vllm/pull/55866)）。排序仍须经过能力校验，不等于插入的候选一定可用。
+当前 CUDA 候选顺序会随架构与特性动态变化（`vllm/platforms/cuda.py` - `_get_backend_priorities`）：
 
-[源码] `vllm/platforms/cuda.py` - `_get_backend_priorities`
+- **非 MLA 路径：** SM100（`major == 10`，Blackwell 架构 GPU 计算能力代号；下文 SM80/SM90 分别对应 Ampere/Hopper 架构）且 causal 时默认优先 `FLASHINFER`，开启 `use_mm_prefix` 时
+  会把 `TRITON_FLASHINFER` 插在最前；非 causal 的 SM100 或其他架构（如 SM80/SM90）优先 `FLASH_ATTN`，
+  SM90 开启 `use_mm_prefix` 时把 `TRITON_FLASH_ATTN` 排在最前。
+- **MLA 路径：** 按架构、KV 是否量化、head 数与 head size 采用独立候选表（例如 SM100 上 sparse MLA、
+  BF16 KV 且 `num_heads <= 16` 时，把 `FLASH_ATTN_MLA_SPARSE_FA4` 排在 `FLASHINFER_MLA_SPARSE` 和
+  `FLASHMLA_SPARSE` 之前）。
 
-[源码] `vllm/v1/attention/selector.py` - `get_attn_backend`：新增 `use_rswa` 能力约束
+排序靠前只代表“先尝试”，依然必须通过后面的能力校验。外部插件还可以通过 `register_backend()`
+（`vllm/v1/attention/backends/registry.py`）覆盖已有 `AttentionBackendEnum` 成员，或传入新字符串名称
+动态注册自定义 backend；动态注册只让名称可被解析，不会自动插入 CUDA 默认优先级，也不绕过校验。
 
-因此“CUDA 上 vLLM 默认就是 FlashAttention”不是稳定结论。正确说法是：**当前平台为当前
-配置排序候选，并选择最高优先级的有效 backend。**
+[源码] `vllm/v1/attention/selector.py` - `AttentionSelectorConfig`、`get_attn_spec_kind`、`get_attn_backend`
 
-v0.32.0 的 registry 允许 `register_backend("NEW_NAME", class_path)` 动态注册名称，
-而不只覆盖既有 enum；已有 enum 的覆盖路径仍保留。注册成功只意味着可被解析，
-不自动加入 CUDA 默认优先级，也不绕过能力校验。
+[源码] `vllm/platforms/cuda.py` - `_get_backend_priorities`、`CudaPlatformBase.get_valid_backends`、`get_attn_backend_cls`
 
 [源码] `vllm/v1/attention/backends/registry.py` - `AttentionBackendEnum.register`、`register_backend`
 
 ### 6.15.5 通用校验并不只看三项
 
-`AttentionBackend.validate_configuration()` 依次检查 head size、activation dtype、KV dtype、
-block size、multimodal prefix、MLA/非 MLA、sink、sparse、per-head scales、compute capability、
-attention type、sliding window、non-causal、batch invariance、KV connector、PCP、adaptive
-verification、DCP、R-SWA 组合以及 backend 自定义组合条件。
+`AttentionBackend.validate_configuration()`（`vllm/v1/attention/backend.py`）把二十多项约束收口在一处：
+`head_size`、activation dtype、`kv_cache_dtype`、`block_size`、`mm_prefix`、MLA/非 MLA、sink、sparse、
+per-head scales、compute capability、`attn_type`、sliding window、R-SWA、non-causal、non-causal MLA+DCP、
+batch invariance、KV connector、HiSparse、PCP、DCP、adaptive verification（device/CPU query 长度不一致），
+最后再调 backend 自定义的 `supports_combination()`。
 
-其中 KV dtype 一项在 v0.33.0 不再只对固定的字面量集合校验：`vllm/config/cache.py` 里的
-`KV_CACHE_DTYPES` 现在是可变列表，平台通过 `register_kv_cache_dtype(name)` 注册一个
-`KVCacheDTypeHandler`（给出存储 torch dtype 与 `KVQuantMode`）后，新名字会被追加进去并同时通过
-CLI/配置校验，`is_known_kv_cache_dtype()` 就是对这张列表做成员判断。随之，`is_quantized_kv_cache`
-从 `vllm/utils/torch_utils.py` 移到 `vllm/v1/kv_cache_interface.py:145`（`flash_attn.py` 与
-`cuda.py` 的导入已同步改动）。这只扩展“有哪些 dtype 名字合法”，不改变上面逐 backend 的 KV dtype 校验：
-backend 的 `supported_kv_cache_dtypes` 不含该名字时仍会被拒绝。上游提交是
-[9499c949b](https://github.com/vllm-project/vllm/commit/9499c949b)
-（[#52670](https://github.com/vllm-project/vllm/pull/52670)）。
+其中 `kv_cache_dtype` 列表 `KV_CACHE_DTYPES`（`vllm/config/cache.py`）支持平台扩展：通过
+`register_kv_cache_dtype()` 注册 `KVCacheDTypeHandler` 后，新名称会被加入 `KV_CACHE_DTYPES` 并通过
+`is_known_kv_cache_dtype()` 校验（是否量化由 `vllm/v1/kv_cache_interface.py` 的
+`is_quantized_kv_cache()` 判定）。但这只扩展“全局认可的 dtype 名字”，单个 backend 仍会检查自己的
+`supported_kv_cache_dtypes`。
+
+随书 `examples/ch06_paged_addressing.py` 中的 `BackendCandidate.rejection_reasons()` 与 `select_backend()`
+实现了这套机制的精简教学版，方便在无 GPU 环境下直观看到高优先级候选被淘汰、回退以及全部淘汰报错的过程。
+
+[源码] `vllm/v1/attention/backend.py` - `AttentionBackend.validate_configuration`
 
 [源码] `vllm/config/cache.py` - `KVCacheDTypeHandler`、`register_kv_cache_dtype`、`is_known_kv_cache_dtype`
 
-```mermaid
-flowchart LR
-    SHAPE["shape"] --> VALID["validation"]
-    DT["dtype and KV dtype"] --> VALID
-    GPU["device capability"] --> VALID
-    PAGE["block size"] --> VALID
-    FEAT["attention features"] --> VALID
-    DIST["connector and parallel modes"] --> VALID
-    VALID --> OK["valid or reason list"]
-```
-
-> **读图方法：** 这是“通用校验并不只看三项”的流程图。先从左向右只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
-
-随书 `BackendCandidate.rejection_reasons()` 是这个机制的简化模型，测试覆盖高优先级候选被过滤
-后回退，以及所有候选都不满足 feature 时失败。
-
 ## 6.16 精读当前 FlashAttention 路径
 
-本节选择 FlashAttention 作为一个**当前可达 backend 示例**，不是宣称所有机器都使用它。
+前面讲的都是跨 backend 的通用契约。本节把 `FlashAttentionBackend`（`vllm/v1/attention/backends/flash_attn.py`）
+作为一个真实可达的示例，完整走一遍“能力声明 -> metadata 构造 -> 写 KV -> 读分页 KV”。
 
 ### 6.16.1 Backend 能力摘要
 
-当前 `FlashAttentionBackend`：
+当前 `FlashAttentionBackend` 的核心声明如下：
 
-- activation dtype 支持 FP16/BF16；
-- KV dtype 列表包含 auto、FP16、BF16 和若干 FP8 表示，最终仍受版本/设备组合校验；
-- 常规 kernel block size 要求为 16 的倍数，特定 FA4 head-size-256 路径有专用 page size；
-- head size 要求为 8 的倍数，常规上限 256，满足 FA4 条件时可到 512；XPU 平台的 SYCL kernel
-  直接支持到 512（v0.33.0 新增分支，`FlashAttentionBackend.supports_head_size`，
-  [d6d5412ca](https://github.com/vllm-project/vllm/commit/d6d5412ca)，
-  [#62014](https://github.com/vllm-project/vllm/pull/62014)）；
-- 支持 sliding window、non-causal 和多种 attention type；
-- mm-prefix 能力要求可用 FA4；仍需通过具体组合校验，不能把类级能力表当作所有配置的保证；
-- 声明 `forward_includes_kv_cache_update=False`，并在 v0.33.0 起声明
-  `supports_kv_cache_update_bypass=True`（`flash_attn.py:281`，含义见 6.13；该取值由
-  [0f6b26191](https://github.com/vllm-project/vllm/commit/0f6b26191)、
-  [#61879](https://github.com/vllm-project/vllm/pull/61879) 加入，基类属性与框架分支来自 #62622）。
+- **dtype / KV dtype：** activation 支持 FP16/BF16；KV dtype 列表包含 `auto`、`float16`、`bfloat16`、
+  `fp8`、`fp8_e4m3`，量化 KV 仍须通过 FA 版本与 GPU 架构组合校验；
+- **kernel block size：** 由 `get_supported_kernel_block_sizes()` 决定，常规 CUDA 路径要求 16 的倍数
+  （`MultipleOf(16)`）；
+- **head size：** 须为 8 的倍数，常规上限 256；
+- **特性支持：** 支持 sliding window、R-SWA、non-causal、batch invariance 和全部四种 `AttentionType`；
+- **KV 写入契约：** 声明 `forward_includes_kv_cache_update = False` 与
+  `supports_kv_cache_update_bypass = True`（见 6.13 节）。
 
-v0.31.0 新增 `FA4DenseAttentionKernel` JIT warmup：只为满足设备、head dimension、
-page size、dtype、量化与并行条件的有限 compile keys 预热。它不替代后续 metadata build，
-也不是“所有 FA4 请求都已预编译”的保证；本章不把编译成功等同于运行时 kernel 正确性。
+> **硬件与特殊尺寸边界（第二遍选读）：**
+>
+> - SM90 + FP8 KV + `head_size == 512` 且使用 FA4 时，`_get_sm90_fa4_fp8_kv_block_size()` 固定返回 `[64]`；
+> - XPU 平台默认 `MultipleOf(64)`，仅当用户显式指定非 64 倍数的 `--block-size` 时放宽为 `MultipleOf(16)`；
+> - 满足 FA4 条件或 XPU 平台时 `head_size` 上限可扩展到 512，`supports_mm_prefix()` 亦要求可用 FA4；
+> - 开启 JIT warmup 且处于 FA4 路径时，`FA4DenseAttentionKernel.get_warmup_keys()` 会为满足设备、head dim、
+>   page size、dtype 等条件的有限 compile keys 预热；它不替代后续 metadata 构造，也不代表运行时零编译。
 
-[源码] `vllm/v1/attention/backends/flash_attn.py` - `FA4DenseAttentionKernel.get_warmup_keys`、
-`FlashAttentionBackend.supports_mm_prefix`
+[源码] `vllm/v1/attention/backends/flash_attn.py` - `FlashAttentionBackend.get_supported_kernel_block_sizes`、`_get_sm90_fa4_fp8_kv_block_size`、`supports_mm_prefix`、`FA4DenseAttentionKernel.get_warmup_keys`
 
 ### 6.16.2 Builder 复制公共分页字段
 
-`FlashAttentionMetadataBuilder.build()` 直接取得 common metadata 中的：
+`FlashAttentionMetadataBuilder.build()` 首先检查是否启用了多模态文档分段（`self.use_doc_segments = True`）：
+若启用且 `build_doc_range_segments(common_attn_metadata)` 返回分段结果，便先将 `common_attn_metadata` 替换为
+分段后的元数据；随后直接读取 `num_reqs`、`num_actual_tokens`、`max_query_len`、`max_seq_len`、
+`query_start_loc`、`seq_lens`、`block_table_tensor`、`slot_mapping` 和 `causal`，再按条件补充 FA3 的 AOT
+`scheduler_metadata`、DCP 局部长度、mm-prefix 区间或 R-SWA 持久缓冲。
 
-```text
-num_reqs, num_actual_tokens
-max_query_len, max_seq_len
-query_start_loc, seq_lens
-block_table_tensor, slot_mapping, causal
-```
-
-然后按 FA 版本、CUDA Graph、DCP、sliding window 和 scheduler AOT metadata 等条件
-补充字段；cascade 相关字段已经删除。FA3 与 FA2 的 graph 支持并不相同，源码将其编码为不同
-`AttentionCGSupport` 等级：FA3 在 v0.32.0 就是 `ALWAYS`；v0.33.0 把 FA4（`get_flash_attn_version() in (3, 4)`，
-[791f92135](https://github.com/vllm-project/vllm/commit/791f92135)，
-[#60908](https://github.com/vllm-project/vllm/pull/60908)）和 XPU 平台
-（`current_platform.is_xpu()`，[35d01660f](https://github.com/vllm-project/vllm/commit/35d01660f)，
-[#62244](https://github.com/vllm-project/vllm/pull/62244)）也列为 `ALWAYS`，FA2 仍为 `UNIFORM_BATCH`
-（`FlashAttentionMetadataBuilder._cudagraph_support`，`flash_attn.py:582`）。v0.32.0 还要求 per-request `causal` tensor 预先是
-`int32`：builder 遇到其他 dtype 直接报错，不在热路径临时转换并分配新 tensor，
-以免破坏 FULL CUDA Graph 对持久地址的依赖。
+它的 CUDA Graph 支持等级写在 `_cudagraph_support`：FA3、FA4 及 XPU 平台为 `AttentionCGSupport.ALWAYS`，
+FA2 为 `AttentionCGSupport.UNIFORM_BATCH`。另外，当 `causal` 是逐请求 tensor 时，builder 强制要求它
+本来就是 `int32`（遇到其他 dtype 直接抛 `ValueError`），以免热路径做类型转换时分配新 tensor 破坏
+FULL CUDA Graph 对固定地址的依赖。
 
 [源码] `vllm/v1/attention/backends/flash_attn.py` - `FlashAttentionMetadataBuilder.build`
 
 ### 6.16.3 第一步：按 slot mapping 写新 K/V
 
-因为 forward 不包含 KV update，统一层先调用 `FlashAttentionImpl.do_kv_cache_update()`。它将
-combined KV tensor 转成 key/value cache view，再调用 `reshape_and_cache_flash()`，以
-`slot_mapping` 做 scatter write。
+由于 `forward_includes_kv_cache_update = False`，统一层先调用 `FlashAttentionImpl.do_kv_cache_update()`：
+先将 combined KV cache 转成 key/value 视图（`kv_cache.transpose(1, 2).split(self.head_size, dim=-1)`），
+再调用 `reshape_and_cache_flash()` 按 `slot_mapping` 执行 scatter 写入。
 
-```mermaid
-flowchart LR
-    K["new key rows"] --> RC["reshape and cache flash"]
-    V["new value rows"] --> RC
-    SM["slot mapping"] --> RC
-    RC --> KC["paged key cache"]
-    RC --> VC["paged value cache"]
-```
-
-> **读图方法：** 阅读“第一步：按 slot mapping 写新 K/V”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从左向右建立顺序，第二遍再核对分支发生的条件。
-
-源码特别说明，K/V 可能包含 graph padding，而 slot mapping 的长度决定实际参与更新的 token
-数，因此不必先对 K/V 做 Python slice。
+源码里有一个实用细节：`key`/`value` 可能带有 CUDA Graph padding，但不需要在 Python 层先做切片，因为
+`reshape_and_cache_flash()` 会直接以 `slot_mapping` 的长度决定实际更新多少个 token（padding 槽值为 `-1`，
+不会落盘）。
 
 ### 6.16.4 第二步：把 combined cache 解释成 K/V view
 
-普通 decoder 路径在 `forward()` 中执行：
+这里要把第 05 章的物理布局和本节的张量维度桥接起来：`create_kv_cache_views()`（`vllm/v1/kv_cache_interface.py`）
+为每层创建的 4D `kv_cache` 视图始终保持统一的**逻辑 shape** `[B, H, N, C]`（即
+`[num_blocks, num_kv_heads, block_size, 2 * head_size]`），而第 05 章解析出的物理布局 `KVCacheLayout`
+（如 `LBNHC` 与 `LBHNC`）完全编码在张量的 **stride** 中。因此 `FlashAttentionImpl.forward()` 里的
+`transpose(1, 2)` 是一次零拷贝视图变换——不搬运任何显存字节，只把逻辑维从 `(B, H, N, 2D)` 对齐成
+FlashAttention 期待的 `(B, N, H, D)`：
 
 ```text
 combined cache: [num_blocks, num_kv_heads, block_size, 2 * head_size]
-transpose and split
-key/value view: [num_blocks, block_size, num_kv_heads, head_size]
+  -- transpose(1, 2) + split(head_size, dim=-1) -->
+key / value view: [num_blocks, block_size, num_kv_heads, head_size]
 ```
 
-具体 stride 还会针对 size-1 dimension 做 canonicalization，以满足较新 FA/TMA 路径的对齐要求。
-这提醒我们：只看 shape 不够，kernel correctness/performance 还可能依赖 stride 和 layout。
+接着对 size-1 维度调用 `canonicalize_singleton_dim_strides()`（例如 TP 后 `num_kv_heads == 1`），满足
+FA3/FA4 在 H100+ 上使用 TMA（Tensor Memory Accelerator，Hopper 及以后架构用于异步搬运多维张量块的硬件单元）时的 16 字节 stride 对齐要求。这说明读底层代码不能只看 tensor shape，
+还必须核对 stride。
 
 ### 6.16.5 第三步：FlashAttention 直接消费 block table
 
-非 DCP 的普通路径从 metadata 取：
+非 DCP 的普通路径把 metadata 里的字段直接映射到 FlashAttention varlen 接口：
 
 ```text
-cu_seqlens_q = query_start_loc
-seqused_k    = seq_lens
-block_table  = block_table
+cu_seqlens_q = attn_metadata.query_start_loc
+seqused_k    = attn_metadata.seq_lens
+block_table  = attn_metadata.block_table
 ```
 
-然后调用 `_FA4_DENSE_ATTENTION_KERNEL` 包装，其 `FA4DenseAttentionKernel.__call__()`
-经 `kernel()` 转到 `flash_attn_varlen_func()`。名称含 FA4 不代表调用时永远是 FA4，
-实际 `fa_version` 仍来自已选择版本。paged K/V cache 作为 `k`、`v`，同时显式传入
-`block_table=block_table`：
+然后通过 `_FA4_DENSE_ATTENTION_KERNEL`（`FA4DenseAttentionKernel.__call__()` -> `kernel()`）调用
+`flash_attn_varlen_func()`。注意类名前缀带 `FA4` 只是统一包装器名称，实际执行的内核版本由传入的
+`fa_version=self.vllm_flash_attn_version` 决定：
 
 ```mermaid
-flowchart TB
-    Q["ragged Q"] --> WRAP["FA4DenseAttentionKernel wrapper"]
-    WRAP --> FA["flash attn varlen, selected fa_version"]
-    KC["paged key cache"] --> FA
-    VC["paged value cache"] --> FA
-    QS["query start locations"] --> FA
-    SL["sequence lengths"] --> FA
-    BT["block table"] --> FA
-    MASK["causal, window, optional mask"] --> FA
-    FA --> O["attention output"]
+flowchart LR
+    subgraph Step1["Step 1: unified_kv_cache_update"]
+        NKV["new K, V"] --> RC["reshape_and_cache_flash"]
+        SM["slot_mapping"] --> RC
+        RC --> CACHE["paged K/V cache"]
+    end
+    subgraph Step2["Step 2: unified_attention_with_output"]
+        Q["ragged Q"] --> FA["flash_attn_varlen_func (selected fa_version)"]
+        CACHE -->|"view + stride canonicalize"| FA
+        QSL["query_start_loc & seq_lens"] --> FA
+        BT["block_table"] --> FA
+        FA --> OUT["attention output"]
+    end
 ```
 
-> **读图方法：** 这张图用于压缩“第三步：FlashAttention 直接消费 block table”的整体关系。先从上向下找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 左右两个子图对应一次 `Attention.forward()` 里的两步 custom op。先看左图：本轮新 K/V 按
+> `slot_mapping` 写进分页 cache；再看右图：`flash_attn_varlen_func` 直接接收分页 cache 与 `block_table`
+> 完成计算。这也直接证明了 **FlashAttention 与分页 KV 并不冲突**：前者是算子算法，后者是地址组织。
 
-这正是“FlashAttention 与分页 KV 不冲突”的源码证据。FlashAttention 描述的是一类高效
-attention 算法/实现；block table 描述 K/V 的地址组织。当前 API 可以同时使用两者。
+### 6.16.6 多卡上下文并行（DCP）分支
 
-### 6.16.6 Cascade 已删除，DCP 仍是独立分支
+当 `dcp_world_size > 1` 时，`FlashAttentionImpl.forward()` 转入 `_forward_with_dcp()`。此时历史 KV
+按上下文分片存在多个 DCP rank 上：
 
-v0.32.0 已删除 `cascade_attention()`、`use_cascade_attention()` 及 FlashAttention
-metadata 中的公共前缀/后缀字段。`SchedulerOutput.num_common_prefix_blocks` 字段在 `05caae03` 里也已删除（第 04 章 4.17.2）；builder 的 `common_prefix_len` 兼容参数仍在，
-源码注释写明“Deprecated and always 0”，调用处传 0（`vllm/v1/attention/backend.py:698`、`:730`）。它只是树外实现的兼容边界，
-不是内置 cascade 仍在执行的证据。Prefix cache 的 block 共享仍存在，不能把“移除
-cascade 计算优化”误解为“移除前缀缓存”。
+- 若本轮没有历史上下文（`max_dcp_context_kv_len == 0`，纯首轮 prefill），直接对本轮新 token 的 Q/K/V
+  调用一次 `flash_attn_varlen_func()`；
+- 否则先在 DCP 组内 `all_gather` query，让每个 rank 用各自的 `block_table` 算出本地历史分片的局部输出与
+  LSE（Log-Sum-Exp，softmax 分母的对数摘要，用于跨分片无损合并局部注意力，公式见 6.19.4 节），再经
+  `dcp_combine()` 合并历史结果；接着对本轮新 token 单独算一次局部 attention，最后由 `merge_attn_states()`
+  把“历史部分”与“新 token 部分”按 LSE 合并。
 
-DCP 路径仍调用 `_forward_with_dcp()`：它按 context 分片计算，再合并带 LSE 的
-attention 状态。该路径继续消费 block table，但不等于旧的公共前缀 cascade。
+若模型启用了 attention sinks（`self.sinks`），`_forward_with_dcp()` 同样传入 `s_aux=self.sinks`：无历史
+上下文时传给那唯一一次调用；有历史上下文时只传给“本轮新 token 分区”那次调用，确保合并后的 softmax
+分母只把每个 sink 计入一次。
 
 ```mermaid
 flowchart TD
-    META["FlashAttention metadata"] --> DCP{"DCP world size > 1?"}
-    DCP -->|"no"| DIRECT["wrapped varlen paged attention"]
-    DCP -->|"yes"| CONTEXT["_forward_with_dcp: local context attention"]
-    CONTEXT --> MERGE["combine attention output and LSE"]
+    META["FlashAttentionMetadata"] --> DCP{"dcp_world_size > 1?"}
+    DCP -->|"no"| DIRECT["single-rank varlen paged attention"]
+    DCP -->|"yes, max_dcp_context_kv_len == 0"| PURE["varlen attention on new Q/K/V (with sinks)"]
+    DCP -->|"yes, has history"| CTX["all_gather Q -> local paged context attn -> dcp_combine"]
+    CTX --> MERGE["merge_attn_states with new-token attn (sinks counted once)"]
 ```
 
-> **读图方法：** 从 DCP 是否启用开始，只区分单 rank 分页路径与跨 rank context 路径。
-> 图中不再有公共 prefix/suffix cascade；前缀共享属于上一章的 KV 所有权机制。
+> **读图方法：** 顶部判断是否开启 DCP：单卡直接走左路；多卡 DCP 再分“无历史纯 prefill”和“有历史分片”
+> 两条支路，右路必须携带 LSE 状态才能正确合并（数学原因见 6.19.4 与第 09 章）。
 
-[源码] `vllm/v1/attention/backends/flash_attn.py` - `FlashAttentionImpl.forward`、`_forward_with_dcp`
-
-[源码] `vllm/v1/attention/backend.py` - `AttentionMetadataBuilder.build` 的兼容参数说明
-
-本章先建立单 rank 基本路径；第 09 章讨论跨 rank softmax 状态为什么不能直接平均。
+[源码] `vllm/v1/attention/backends/flash_attn.py` - `FlashAttentionImpl.do_kv_cache_update`、`forward`、`_forward_with_dcp`、`FA4DenseAttentionKernel`
 
 ## 6.17 `vllm/v1/attention/ops/paged_attn.py` 在当前代码中的真实位置
 
-文件 `vllm/v1/attention/ops/paged_attn.py` 只有一个很薄的 `PagedAttention` helper，主要做两件事：
+不少读者在仓库里搜 `PagedAttention`，会一眼找到 `vllm/v1/attention/ops/paged_attn.py`，以为它就是全系统
+的分页注意力总入口。实际上这个文件只有一个很薄的 `PagedAttention` helper，只做两件事：
 
-1. 按特定 layout 将 combined cache 拆成 key/value view；
-2. 调用 `reshape_and_cache()` 通过 slot mapping 写入分页 cache。
+1. `split_kv_cache()`：按特定交错布局把 combined cache 拆成 key/value 视图；
+2. `write_to_paged_cache()`：调用 `ops.reshape_and_cache()` 按 `slot_mapping` 写入缓存。
 
-在本章固定 revision 中，对 `PagedAttention.split_kv_cache()` 和
-`write_to_paged_cache()` 的 Python 引用出现在 ROCm attention backend。前一节的 NVIDIA
-FlashAttention 路径直接使用自己的 cache view、`reshape_and_cache_flash()` 和
-`flash_attn_varlen_func(block_table=...)`。
+在当前 revision 中，调用 `PagedAttention.split_kv_cache()` 和 `write_to_paged_cache()` 的 Python 路径
+只位于 `vllm/v1/attention/backends/rocm_attn.py`。NVIDIA 平台上的 FlashAttention、FlashInfer 和 Triton
+路径都使用各自的分页读写接口：
 
 ```mermaid
 flowchart TD
-    IDEA["paged KV addressing contract"] --> FA["FlashAttention paged path"]
-    IDEA --> FI["FlashInfer paged path"]
-    IDEA --> TR["Triton paged path"]
-    IDEA --> ROCM["ROCm path using PagedAttention helper"]
-    HELPER["ops PagedAttention class"] --> ROCM
+    IDEA["paged KV addressing contract (block_table + slot_mapping)"] --> FA["FlashAttentionBackend"]
+    IDEA --> FI["FlashInferBackend"]
+    IDEA --> TR["TritonAttentionBackend"]
+    IDEA --> ROCM["RocmAttentionBackend"]
+    HELPER["ops/paged_attn.py: class PagedAttention"] --> ROCM
 ```
 
-> **读图方法：** 阅读“`vllm/v1/attention/ops/paged_attn.py` 在当前代码中的真实位置”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 把顶层的“分页 KV 寻址契约”和底层的具体工具类分开看：所有主流 backend 都遵守顶层契约，
+> 但 `class PagedAttention` 目前只服务于最右侧的 `RocmAttentionBackend`。
 
-所以不能用“有没有调用 `class PagedAttention`”判断当前执行是否采用分页 KV。应检查所选
-backend 的 cache layout、metadata 和 kernel 调用是否消费 block table。
+所以**不能用“有没有调用 `class PagedAttention`”判断是否启用了分页 KV**，而应查看所选 backend 的
+cache 布局、metadata 和 kernel 调用是否消费 `block_table`。
+
+[源码] `vllm/v1/attention/ops/paged_attn.py` - `PagedAttention.split_kv_cache`、`write_to_paged_cache`
+
+[源码] `vllm/v1/attention/backends/rocm_attn.py` - `PagedAttention.split_kv_cache`、`PagedAttention.write_to_paged_cache` 调用点
 
 ## 6.18 分页只改变地址，不应改变数学结果
 
-对一个 query 向量 $q$ 和逻辑顺序 K/V（$k_j$、$v_j$ 是第 $j$ 个位置的 key、value 向量）：
+把所有工程细节剥掉，attention 对单个 query 向量 $q$ 和逻辑顺序的 K/V（$k_j, v_j$ 为第 $j$ 个位置的
+key、value 向量）做的仍是第 01 章那三步标准计算：
 
 $$
-s_j = \frac{q \cdot k_j}{\sqrt{d_h}}
-$$
-
-$$
-a_j = \frac{e^{s_j}}{\sum_t e^{s_t}}
-$$
-
-$$
+s_j = \frac{q \cdot k_j}{\sqrt{d_h}},\qquad
+a_j = \frac{e^{s_j}}{\sum_t e^{s_t}},\qquad
 o = \sum_j a_j v_j
 $$
 
-**白话：**先给每个历史位置打分（query 和这个位置的 key 有多相像），再把分数变成加起来为 1 的权重，最后用权重把各位置的 value 加权求和得到输出。
+**白话：** 先算 query 与每个历史位置 key 的相似度打分，再经 softmax 归一化成和为 1 的权重，最后用权重
+对各位置 value 加权求和得到输出。
 
-**其中：**$q$、$k_j$ 都是长度为 $d_h$ 的向量；$s_j$ 是第 $j$ 个位置的分数，无单位；$a_j$ 是 softmax 之后的 attention 权重，无单位，$\sum_j a_j=1$；
-$t$ 是对所有位置求和的下标；$v_j$ 是第 $j$ 个位置的 value 向量；$o$ 是输出向量（本节局部字母，长度与 $v_j$ 相同）。
+**其中：** $q$、$k_j$ 都是长度为 $d_h$ 的向量；$s_j$ 是第 $j$ 个位置的打分（无单位）；$a_j$ 是 softmax
+后的 attention 权重（无单位，$\sum_j a_j=1$）；$t$ 为求和下标；$v_j$ 是第 $j$ 个位置的 value 向量；
+$o$ 是输出向量（本节局部字母，长度与 $v_j$ 相同）。
 
-**怎么算出来：**
+**怎么算出来：** 点积 $q\cdot k_j$ 把 $d_h$ 项相乘再相加，除以 $\sqrt{d_h}$ 防止 $d_h$ 较大时方差过大导致
+softmax 过于尖锐；取指数再除以总和得到非负且和为 1 的权重；最后按权重线性组合 $v_j$。
+代入 $d_h=4$、$q=(1,1,1,1)$，三组 key 为 $k_0=(0,0,0,0)$、$k_1=(1,1,0,0)$、$k_2=(1,1,1,1)$，
+value 为 $v_0=(1,0)$、$v_1=(0,1)$、$v_2=(1,1)$：
 
-1. 点积 $q\cdot k_j=\sum_c q_c k_{j,c}$ 把 $d_h$ 对元素的乘积加起来。若各元素大致独立、均值 0、方差 1，这个和的方差是 $d_h$，标准差是 $\sqrt{d_h}$；
-   除以 $\sqrt{d_h}$ 让分数回到同一量级，避免 $d_h$ 大时 softmax 过于尖锐。
-2. 分数可正可负，取 $e^{s_j}$ 保证为正；除以全部位置的 $e^{s_t}$ 之和，权重就加起来等于 1。
-3. 用权重对 $v_j$ 加权求和：权重大的位置贡献大。
+- 点积为 $0, 2, 4$，除以 $\sqrt{4}=2$ 得 $(s_0, s_1, s_2)=(0, 1, 2)$；
+- $(e^{s_0}, e^{s_1}, e^{s_2})=(1, 2.718, 7.389)$，和为 $11.107$，得权重 $(a_0, a_1, a_2)=(0.090, 0.245, 0.665)$；
+- $o = 0.090(1,0) + 0.245(0,1) + 0.665(1,1) = (0.755, 0.910)$。
 
-代入 $d_h=4$、$q=(1,1,1,1)$，三个位置的 key 是 $k_0=(0,0,0,0)$、$k_1=(1,1,0,0)$、$k_2=(1,1,1,1)$，value 是 $v_0=(1,0)$、$v_1=(0,1)$、$v_2=(1,1)$：
+**核对：** 随书 `contiguous_attention()`（`examples/ch06_paged_addressing.py`）默认 `scale = 1 / sqrt(len(query))`
+并执行相同计算；实际 GPU kernel 为了避免物化整条分数向量，会把这三步改写成分块累计的 online softmax（见 6.19.4）。
 
-- 点积是 $0$、$2$、$4$，$\sqrt{d_h}=2$，所以 $(s_0,s_1,s_2)=(0,\,1,\,2)$；
-- $(e^{s_0},e^{s_1},e^{s_2})=(1,\,2.718,\,7.389)$，和为 $11.107$，所以 $(a_0,a_1,a_2)=(0.090,\,0.245,\,0.665)$（和为 1）；
-- $o=0.090\,(1,0)+0.245\,(0,1)+0.665\,(1,1)=(0.755,\,0.910)$。
-
-**核对：**随书 `contiguous_attention()` 默认 `scale = 1/sqrt(len(query))`，并用 softmax 之后对 value 加权求和（`examples/ch06_paged_addressing.py`）；
-上面三步的数字都可以用计算器逐步复核（$e^0=1$、$e^1=2.718$、$e^2=7.389$，和 $11.107$）。FlashAttention 等 kernel 为了不保存完整分数向量，把这三步做成分块累计，见 6.19.4。
-
-分页实现改变的是取得 $k_j$、$v_j$ 的方式：
+分页改变的只是取出 $(k_j, v_j)$ 的地址方式：
 
 $$
 (k_j,v_j)=\mathtt{kv\_cache}\bigl[\mathtt{block\_table}[\lfloor j/B_{\mathrm{blk}}\rfloor],\;j\bmod B_{\mathrm{blk}}\bigr]
 $$
 
-**白话：**第 $j$ 个历史位置的 K/V，不再是“连续数组的第 $j$ 项”，而是先用 block table 找到它住的物理块，再取块内第几格。
+**白话：** 第 $j$ 个历史位置的 K/V 不再取自连续数组下标 $j$，而是先查 block table 找到物理块号，再取块内偏移。
 
-**其中：**$\mathtt{kv\_cache}[\,b,\mathrm{off}\,]$ 表示物理 KV cache 里物理块 $b$ 的第 $\mathrm{off}$ 个槽（里面存着该位置的 K 和 V）；
-$j$ 是逻辑位置（即 6.4 节的 $\mathrm{pos}$）；$B_{\mathrm{blk}}$ 是与所读表一致的 block size；
-$\lfloor j/B_{\mathrm{blk}}\rfloor$ 是逻辑块号 $i$，$j\bmod B_{\mathrm{blk}}$ 是块内偏移 $\mathrm{off}$。
+**其中：** $\mathtt{kv\_cache}[b, \mathrm{off}]$ 表示物理块 $b$ 内第 $\mathrm{off}$ 个 token 槽；$j$ 是逻辑位置
+（即 6.4 节的 $\mathrm{pos}$）；$B_{\mathrm{blk}}$ 与所读表粒度一致。
 
-**怎么算出来：**这就是 6.4 节三个式子把 $\mathrm{pos}$ 换成 $j$ 的结果：$i=\lfloor j/B_{\mathrm{blk}}\rfloor$，$\mathrm{off}=j\bmod B_{\mathrm{blk}}$，$b=\mathtt{block\_table}[i]$，
-再把二元坐标 $(b,\mathrm{off})$ 直接当成 cache 的下标，不展平成 $\mathrm{slot}=bB_{\mathrm{blk}}+\mathrm{off}$（两者指向同一个槽）。
-继续用上面的三个位置，$B_{\mathrm{blk}}=2$、块表 `[7,4]`：$j=0$ 在块 7 偏移 0，$j=1$ 在块 7 偏移 1（slot $7\times2+1=15$），
-$j=2$ 在块 `table[1]=4` 偏移 0（slot $4\times2+0=8$）。三个位置的物理槽 14、15、8 并不连续，但逻辑顺序 $j=0,1,2$ 没变，所以 $s_j$、$a_j$、$o$ 的结果与连续存放完全相同。
+**怎么算出来：** 将 6.4 节公式中的 $\mathrm{pos}$ 换为 $j$，直接用二元坐标 $(b, \mathrm{off})$ 索引 cache。
+仍取上面三个位置，设 $B_{\mathrm{blk}}=2$、块表 `[7, 4]`：$j=0,1$ 落在物理块 7 偏移 `0, 1`（槽 14、15），
+$j=2$ 落在物理块 4 偏移 `0`（槽 8）。物理槽 `14, 15, 8` 并不连续，但取出的逻辑顺序仍是 $j=0,1,2$，
+所以算出的 $s_j, a_j, o$ 与连续存放完全一致。
 
-**核对：**当前 FlashAttention 路径把 `block_table` 直接交给 `flash_attn_varlen_func`（6.16.5）；随书 `paged_attention()` 先按块表 gather 再调用同一个 `contiguous_attention()`，测试用非连续块表验证。
-
-只要地址翻译保持逻辑次序、mask 和数值精度相同，分页与连续布局的参考输出应一致。
+**核对：** 随书 `paged_attention()` 先按块表 gather 再调同一 `contiguous_attention()`，单元测试用非连续块表
+验证逐元素近似相等（证明地址语义等价，不声称浮点并行 kernel 逐 bit 相同）。
 
 ```mermaid
 flowchart LR
@@ -1662,74 +1507,37 @@ flowchart LR
     MATH --> SAME["same reference output"]
 ```
 
-> **读图方法：** 这张图用于压缩“分页只改变地址，不应改变数学结果”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
-
-随书 `paged_attention()` 先按块表 gather，再调用同一 `contiguous_attention()`；测试使用非连续
-块表验证逐元素近似相等。它证明的是**地址语义**，不证明浮点 kernel bitwise 一致或性能相同。
+> **读图方法：** 上下两条路起点相同（同一条逻辑序列），中间唯一差别是下路多了一步 `block-table` 地址翻译；
+> 只要逻辑顺序、mask 和精度一致，两路汇入同一个 attention 数学公式，参考输出相同。
 
 ## 6.19 怎样读一个真实 Paged Attention Kernel
 
-仓库中的 `docs/design/paged_attention.md` 讲解的是历史 CUDA kernel。它仍适合学习底层阅读
-方法，但必须把历史符号重新映射到当前可达 backend，不能把文档中的函数名直接当成当前统一
-执行路径。
+仓库中的 `docs/design/paged_attention.md` 讲解的是早期手写 CUDA kernel。它仍是学习底层线程组织的好材料，
+但读完后不能把其中的函数名直接当成当前默认执行路径。遇到任何现代 Triton/CUDA paged attention kernel，
+建议按下面五层从外向内读，不要一上来就钻进 warp/thread 索引。
 
 ### 6.19.1 第一层：先写出输入输出 shape
 
-不要从 thread index 开始。先记录：
-
-```text
-Q shape and dtype
-K/V cache shape, layout and stride
-block table shape and block size
-sequence lengths and query boundaries
-output shape
-mask, scale and quantization metadata
-```
-
-若这些还不清楚，任何 warp-level 解释都缺少坐标系。
+先拿纸记清六个要素：Q 的 shape 和 dtype、K/V cache 的 shape/layout/stride、block table 的 shape 和
+block size、sequence lengths 与 query boundaries、output shape，以及 mask/scale/量化参数。坐标系没定之前，
+看指针偏移几乎必然迷路。
 
 ### 6.19.2 第二层：找 grid 中每一维代表什么
 
-常见映射可能涉及 sequence、query head、KV head、token tile、partition 或 split-K，但不要凭经验
-猜。找到 launch site 和 `program_id`/`blockIdx` 的实际使用：
-
-```mermaid
-flowchart LR
-    LAUNCH["launch grid"] --> G0["grid dimension 0 meaning"]
-    LAUNCH --> G1["grid dimension 1 meaning"]
-    LAUNCH --> G2["grid dimension 2 meaning"]
-    G0 --> WORK["one program work set"]
-    G1 --> WORK
-    G2 --> WORK
-```
-
-> **读图方法：** 这是“第二层：找 grid 中每一维代表什么”的流程图。先从左向右只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+直接找 kernel launch 处的 grid 定义和函数体里 `program_id(0/1/2)` 或 `blockIdx.x/y/z` 的用法，明确一个
+program（或 thread block）到底负责哪个请求、哪几个 head、哪一段 query 或哪一个 KV 分片（split-K）。
 
 ### 6.19.3 第三层：单独标出分页地址翻译
 
-在所有 pointer arithmetic 中，先圈出：
-
-```text
-logical token/block index
-block-table load
-physical block ID
-in-block offset
-layout stride
-final K/V pointer
-```
-
-然后再看 vector width、coalescing、TMA 或 shared-memory staging。这样可以把“地址是否正确”和
-“地址是否高效”分开验证。
+在指针运算里先把逻辑块号、block table 加载、物理块号、块内偏移、layout stride 和最终 K/V 指针这六行
+圈出来，先确认“读的地址对不对”，再去管向量化加载、coalescing、TMA 或 shared memory staging 这些优化。
 
 ### 6.19.4 第四层：追踪 online softmax 状态
 
-这里的 online 是“分块到来、边读边累计”，不是在线 HTTP 服务。先想象统计两组
-候选：第一组总权重为 9，第二组为 1，合并输出应按 9:1 加权，不能取两个局部
-输出的简单平均。为了不保存完整分数矩阵，kernel 只保留能继续累计的摘要。
-
-长 KV 往往按 tile/partition 处理。tile 是本轮处理的一小片 K/V。对一个 Query，
-$s_j$ 为第 $j$ 个候选的无单位分数；稳定 softmax 通常维护局部最大值 $m$、归一化分母 $Z$ 和
-加权输出状态 $o$。新 tile 到来时旧状态需要按新的最大值重标定：
+这里的 online 指“KV 分块（tile）到来、边读边累计”，不是在线 HTTP 服务。想象合并两组候选：第一组总权重
+为 9，第二组为 1，最终输出必须按 `9:1` 加权，绝不能把两个局部输出直接平均。为了不在显存里存下完整分数
+矩阵，kernel 对每个 query 只维护三个滚动摘要：当前最大分数 $m$、归一化分母 $Z$ 和当前输出 $o$。当新
+tile 到来时，把旧摘要重标定到新最大值 $m'$ 再合入新 tile：
 
 $$
 m' = \max(m, m_{\mathrm{tile}})
@@ -1743,23 +1551,22 @@ $$
 o' = \frac{e^{m-m'}Z\,o+\sum_{j\in\mathrm{tile}}e^{s_j-m'}v_j}{Z'}
 $$
 
-**白话：**每读一个新 tile，就把“到目前为止的摘要”换到新的最大值上重新计价，再把新 tile 的贡献加进去；摘要只有三样东西（最大值、分母、输出），不需要保留全部分数。
+**白话：** 每读入一片新 KV tile，就把旧的最大值、分母和输出换算到新的最大值基准上，再把新 tile 的贡献
+加进来；全程只保留三项状态，不需要保存完整分数向量。
 
-**其中：**$m$、$Z$、$o$ 是只处理了此前所有 tile 之后的最大值、分母和（已归一化的）输出，$m$、$Z$ 是标量，$o$ 是长度为 Value 维度的向量；
-带撇号的 $m'$、$Z'$、$o'$ 是合入新 tile 之后的值；$m_{\mathrm{tile}}$ 是新片段的最大分数；$j\in\mathrm{tile}$ 表示对新片段里的每个候选求和；
-$s_j$、$v_j$ 同 6.18 节。第一个 tile 到来之前取 $m=-\infty$、$Z=0$、$o=0$，此时 $e^{m-m'}=0$，旧状态不起作用。
-分母 $Z$ 保存的是 $\sum_j \exp(s_j-m)$（对已处理的所有 $j$）。
+**其中：** $m, Z, o$ 是此前所有 tile 累计得到的最大值、分母和（已归一化的）输出（$m, Z$ 为标量，$o$ 为与
+value 等长的向量）；$m', Z', o'$ 是合入新 tile 后的值；$m_{\mathrm{tile}}$ 是新 tile 内的最大分数；
+$s_j, v_j$ 同 6.18 节。初始取 $m=-\infty, Z=0, o=0$，此时 $e^{m-m'}=0$，旧状态不起作用。
 
 **怎么算出来：**
 
-1. 直接算 $\sum_j e^{s_j}$ 可能溢出，所以减去最大值：$Z=\sum_j e^{s_j-m}$，每一项都不超过 1。
-2. 新 tile 把最大值抬到 $m'$。旧的每一项要改成相对于 $m'$ 的写法：$e^{s_j-m'}=e^{s_j-m}\cdot e^{m-m'}$，
-   所以旧分母整体乘以 $e^{m-m'}$（因子不超过 1）；新 tile 里的项直接用 $m'$ 计算，两部分相加得到 $Z'$。
-3. 输出同理：旧输出 $o$ 已经除以过 $Z$，先乘回 $Z$ 得到旧的未归一化加权和 $Z\,o=\sum_j e^{s_j-m}v_j$，再乘同一个 $e^{m-m'}$ 换到 $m'$，
-   加上新 tile 的 $\sum e^{s_j-m'}v_j$，最后除以新的分母 $Z'$。
-4. 不管 tile 怎么切分，最后一个 tile 之后的 $o$ 都等于 6.18 节一次性算出来的 $o$。
+1. 为防止 $e^{s_j}$ 上溢，所有指数都减去当前最大值：$Z = \sum_j e^{s_j - m}$。
+2. 新 tile 到来后最大值变为 $m'$，旧项需改写为 $e^{s_j - m'} = e^{s_j - m} \cdot e^{m - m'}$，因此旧分母
+   整体乘以衰减因子 $e^{m - m'} \le 1$，加上新 tile 的 $\sum e^{s_j - m'}$ 即得 $Z'$。
+3. 旧输出先乘回 $Z$ 还原成未归一化加权和 $Z\,o$，乘同一因子 $e^{m - m'}$，加上新 tile 加权和后再除以 $Z'$。
+   无论如何切分 tile，最后一个 tile 结束时的 $o$ 与 6.18 节一次算出的结果完全一致。
 
-LSE 指 $\log\sum_j e^{s_j}$，这里 $\log$ 是自然对数。可由 $m$ 与 $Z$ 得到：
+Log-Sum-Exp（$\operatorname{LSE}=\log\sum_j e^{s_j}$，自然对数）可直接由 $m$ 与 $Z$ 算出：
 
 $$
 \operatorname{LSE}=m+\log Z
@@ -1767,495 +1574,257 @@ $$
 
 推导：$\log\sum_j e^{s_j}=\log\bigl(e^{m}\sum_j e^{s_j-m}\bigr)=m+\log Z$。
 
-手算例子：沿用 6.18 节的三个分数 $(s_0,s_1,s_2)=(0,1,2)$ 与 $v_0=(1,0)$、$v_1=(0,1)$、$v_2=(1,1)$，把它们切成 tile 0（$j=0,1$）和 tile 1（$j=2$）：
+**手算例子：** 沿用 6.18 节的 $(s_0, s_1, s_2)=(0, 1, 2)$ 与 $v_0=(1,0), v_1=(0,1), v_2=(1,1)$，拆成
+tile 0（$j=0, 1$）与 tile 1（$j=2$）：
 
-- tile 0（旧状态为空）：$m_{\mathrm{tile}}=1$，$m'=1$，$Z'=e^{0-1}+e^{1-1}=0.368+1=1.368$，
-  $o'=\bigl(e^{-1}(1,0)+1\cdot(0,1)\bigr)/1.368=(0.269,\,0.731)$；
-- tile 1：$m=1$、$Z=1.368$、$o=(0.269,0.731)$，$m_{\mathrm{tile}}=2$，所以 $m'=2$，重标定因子 $e^{m-m'}=e^{-1}=0.368$，
-  $Z'=0.368\times1.368+e^{2-2}=0.503+1=1.503$，
-  $o'=\bigl(0.368\times1.368\times(0.269,0.731)+1\cdot(1,1)\bigr)/1.503=(0.755,\,0.910)$，
-  与 6.18 节一次算出的 $o=(0.755,0.910)$ 一致；
-- LSE：$m+\log Z=2+\log1.503=2.408$，直接算 $\log(e^0+e^1+e^2)=\log11.107=2.408$，一致。
+- tile 0：$m'=1$，$Z'=e^{0-1}+e^{1-1}=0.368+1=1.368$，$o'=\bigl(0.368(1,0)+1(0,1)\bigr)/1.368=(0.269, 0.731)$；
+- tile 1：$m_{\mathrm{tile}}=2 \Rightarrow m'=2$，重标定因子 $e^{1-2}=0.368$，
+  $Z'=0.368\times 1.368 + 1 = 1.503$，
+  $o'=\bigl(0.368\times 1.368\times(0.269,0.731)+1\cdot(1,1)\bigr)/1.503=(0.755, 0.910)$，与 6.18 节一致；
+- $\operatorname{LSE} = 2 + \log 1.503 = 2.408 = \log 11.107$，一致。
 
-**核对：**Triton 版的递推在 `softmax_step()`（`vllm/v1/attention/ops/triton_attention_helpers.py:462`）：
-`m_j = tl.maximum(M, tl.max(S, axis=1))`（$m'$，`:472`）、`alpha = tl.exp(M - safe_m_j)`（$e^{m-m'}$，`:481`）、
-`L_new = L * alpha + l_j`（$Z'$，`:483`；`safe_m_j` 在最大值仍是 $-\infty$ 时改用 0，使第一个 tile 的 `alpha` 为 0，对应上面 $m=-\infty,Z=0$ 的约定）。
-调用方 `vllm/v1/attention/ops/triton_unified_attention.py` 在 `:682-683` 取回 `alpha` 并把累加器乘上去，之后按 V 的量化方式分两个分支累加：开启 per-token-head scale 时 `P_v = (P * v_token_head_scales[None, :]).to(V.dtype)`（`:702`）再 `acc += tl.dot(P_v, V)`（`:703`）；
-默认分支是 `acc += tl.dot((P * p_scale).to(V.dtype), V) / p_scale`（`:713`），`p_scale` 在 FP8 的 V 上取 256 或 128、其余为 1，只是为了让 FP8 点积里的权重不下溢，点积之后再除回去，数学上与不缩放相同。
-非 3D 路径在收尾处 `acc = acc / L[:, None]`（`:773`）归一化；3D（`IS_3D`）路径先存每段的局部结果，由 `reduce_segments` 合并。源码里的 `acc` 存的是未归一化的 $Z\,o$，结果与上面先归一化再重标定的写法等价。上面的数字可以按 6.18 节的三个分数手算复核（$\log 11.107=2.408$）。
-DCP 或 split-K 最终合并的正是这类 `(output, LSE)` 状态（第 09 章对每个 DCP shard $i$ 写作 $\operatorname{LSE}_i$），而不是
-直接平均各分区输出。随书教学模型没有实现 online softmax（见 6.20）。
-
-[源码] `vllm/v1/attention/ops/triton_attention_helpers.py` - `softmax_step`
+**核对：** Triton 版的递推实现在 `softmax_step()`（`vllm/v1/attention/ops/triton_attention_helpers.py`）：
+`m_j = tl.maximum(M, tl.max(S, axis=1))`（$m'$）、`alpha = tl.exp(M - safe_m_j)`（$e^{m-m'}$）、
+`L_new = L * alpha + l_j`（$Z'$，空行最大值仍为 $-\infty$ 时 `safe_m_j` 置 0 使首 tile 的 `alpha` 为 0）。
+调用方 `vllm/v1/attention/ops/triton_unified_attention.py` 先用 `acc = acc * alpha[:, None]` 重标定未归一化的
+累加器 `acc`（即 $Z\,o$），再累加 `P @ V`（支持 per-token-head scale 与 FP8 下溢防缩放 `p_scale`）；
+单段模式结尾处 `acc / L[:, None]` 归一化，3D 分段模式则由 `reduce_segments` 按局部状态合并。这同样是
+split-K 与第 09 章 DCP 必须合并 `(output, LSE)` 的数学基础。
 
 ```mermaid
 flowchart LR
-    T0["KV tile 0"] --> S0["local max, sum, output"]
-    T1["KV tile 1"] --> S1["local max, sum, output"]
-    S0 --> MERGE["stable softmax state merge"]
-    S1 --> MERGE
-    MERGE --> OUT["normalized output"]
+    T0["KV tile 0"] --> S0["local (m, Z, acc)"]
+    T1["KV tile 1"] --> S1["rescale old state by exp(m - m') and accumulate"]
+    S0 --> S1
+    S1 --> OUT["final normalized output (and LSE)"]
 ```
 
-> **读图方法：** 阅读“第四层：追踪 online softmax 状态”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从左向右建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 从左向右看滚动更新过程：每来一个新 KV tile，不是把结果存起来最后求平均，而是先用
+> `exp(m - m')` 把旧状态换到统一尺度再累加，全部 tile 结束后才除以最终分母 `Z`。
+
+[源码] `vllm/v1/attention/ops/triton_attention_helpers.py` - `softmax_step`
+
+[源码] `vllm/v1/attention/ops/triton_unified_attention.py` - `softmax_step` 调用与 `reduce_segments`
 
 ### 6.19.5 第五层：最后才分析性能
 
-按证据检查：
-
-- 全局内存加载是否合并；
-- 同一 K/V 是否在 query heads 间复用；
-- shared memory 与 register 是否成为 occupancy 限制；
-- page 边界是否增加不规则加载；
-- partition 是否增加中间 buffer 和第二次归约；
-- decode batch 是否足够填满设备；
-- graph replay 是否消除了 launch overhead。
-
-性能判断必须绑定真实 shape 和 profiler。代码里“看起来多一次 load”不等于端到端一定更慢。
+只有在地址和数值逻辑完全确认后，才结合 profiler 检查全局内存合并访问、GQA head 复用、shared memory
+与寄存器占用、page 边界不规则访存、split-K 二次归约开销和 CUDA Graph replay 效果。代码里“看起来多
+一次 load”并不自动等于端到端更慢。
 
 ## 6.20 随书教学模型
 
-文件 `examples/ch06_paged_addressing.py` 只依赖 Python 标准库，包含：
+文件 `examples/ch06_paged_addressing.py` 只依赖 Python 标准库，把本章最核心的契约浓缩成 8 个小函数：
 
 | 函数 | 观察目标 |
 |---|---|
-| `expand_manager_blocks()` | backend 边界的 kernel 表映射，支持教学用 stride 参数 |
+| `expand_manager_blocks()` | backend 边界的 kernel 表映射（含可选 `kernel_block_stride`） |
 | `slot_for_position()` | 单 token 地址公式 |
 | `build_query_start_loc()` | ragged query 累计边界 |
-| `build_slot_mapping()` | per-token scatter 地址与 padding |
-| `scatter_cache()` | 通过 slot mapping 写分页 cache |
-| `gather_sequence()` | 通过 block table 恢复逻辑顺序 |
+| `build_slot_mapping()` | 展平写槽位、padding 与禁用开关 |
+| `scatter_cache()` | 按 `slot_mapping` 写分页 cache |
+| `gather_sequence()` | 按 `block_table` 恢复逻辑顺序 |
 | `paged_attention()` | 分页与连续 attention 数值等价 |
 | `select_backend()` | 候选能力过滤与优先级选择 |
 
-运行：
+在 `vllm_reader` 仓库根目录运行：
 
 ```bash
-# 在 vllm_reader 仓库根目录运行
 python3 examples/ch06_paged_addressing.py
 python3 -m unittest tests.test_ch06_paged_addressing -v
 ```
 
-教学模型刻意省略：多 head/GQA 布局、真实 cache stride、量化 scale、mask、sliding window、
-prefix cache 生命周期、CUDA 并行、online softmax、DCP、graph capture 和异步 copy。它不能用于
-估算 vLLM kernel latency。
+教学模型刻意省略了多 head/GQA 布局、真实 cache stride、量化 scale、mask、sliding window、online softmax、
+DCP 和 CUDA Graph，只用来验证地址与选择契约，不能用来估算 GPU 性能。
 
 ## 6.21 测试怎样固定核心契约
 
-本章 15 个测试分为三组：
+随书 `tests/test_ch06_paged_addressing.py` 的 15 个纯 Python 单元测试在本地 CPU 即可全部跑通，覆盖
+三组核心不变量：
 
-### 地址测试
+- **地址映射：** manager 32-token 块在边界展开为 16-token kernel 块（不改写持久表）、带 stride 间隔的
+  packed 映射、不可整除时报错、非连续块表手算槽位、`query_start_loc` 累计边界、`slot_mapping` padding
+  及关闭开关。
+- **缓存与数值：** scatter 后按块表 gather 还原逻辑序列、`PAD_SLOT_ID` 无副作用、分页与连续 attention
+  等价、两个请求共享相同 prefix 物理块。
+- **Backend 选择：** 最高优先级有效候选胜出、高优先级被拒后回退并保留原因、特性不满足时无可用候选报错。
 
-> **本节先看：** 下面先给出“地址测试”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+在上游 vLLM 仓库中，GPU 侧关键契约由 `tests/v1/worker/test_gpu_block_table.py` 固定，包括多组融合写入
+保留原始 manager ID（`test_block_tables_apply_staged_writes_fuses_kv_groups`）、跨多块并行写入
+（`test_block_tables_fused_write_spans_multiple_chunks`）、共享缓冲旧行清零
+（`test_shared_block_tables_clear_rows_from_larger_batch`、`test_clear_input_block_tables_drops_stale_entries`）、
+滑窗窗口外表项置 0（`test_gather_block_tables_nulls_blocks_below_sliding_window`）、仅对
+`dcp_sharded=True` 组做局部位置换算（`test_dcp_slot_mapping_only_shards_sharded_groups`）以及 dummy table
+清零与地址稳定性（`test_get_dummy_block_tables_returns_zeroed_rows`）。这些是 GPU 测试，当前无 CUDA
+环境未执行。
 
-- manager 32-token block 在 backend 边界展开为 16-token kernel blocks；
-- 带间隔布局使用独立 kernel-block stride；
-- 持久 manager 表保持不变，连续拆页下两套坐标指向相同 slot；
-- 不可整除时拒绝；
-- 非连续块表的手算 slot；
-- ragged query boundaries；
-- slot mapping 扁平化与 padding；
-- group 禁用 slot mapping。
+[测试] `tests/test_ch06_paged_addressing.py`
 
-### Cache 与数值测试
-
-> **本节先看：** 下面先给出“Cache 与数值测试”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
-
-- scatter 后按块表 gather 恢复逻辑次序；
-- `PAD_SLOT_ID` 无副作用；
-- paged attention 与连续 reference 等价；
-- 两请求可共享相同 prefix physical block。
-
-### Backend 测试
-
-> **本节先看：** 下面先给出“Backend 测试”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
-
-- 最高优先级有效候选胜出；
-- 更高优先级候选被拒后回退并保留原因；
-- feature 约束可让所有候选无效。
-
-上游 `tests/v1/worker/test_gpu_block_table.py` 固定了 fused multi-group writes 原样保留
-manager IDs、DCP local slot、vacated row 清零和 dummy table 地址稳定性；v0.33.0 新增的用例分别在
-6.6.3（共享缓冲旧行清零）、6.6.4（滑窗窗口外表项置 null）与 6.6.5（多块 staged write）里给出测试名。
-DCP 用例已更名为 `test_dcp_slot_mapping_only_shards_sharded_groups`；它验证仅
-`dcp_sharded=True` 的组转换为 local position，不再验证持久表展开。这些是 GPU 测试，本地无
-CUDA 环境没有执行。
+[测试] `tests/v1/worker/test_gpu_block_table.py`
 
 ## 6.22 可复现实验
 
-完整步骤见 `experiments/ch06-paged-attention.md`。
+完整命令、记录表格和约束见 [第 06 章实验文档](../../experiments/ch06-paged-attention.md)（本机无可用 NVIDIA GPU runtime，以下动态验证需在目标 GPU 环境执行）：
 
-### 实验 A：打印真实 backend，而不是猜
-
-记录 GPU、compute capability、模型、dtype、KV dtype、block size、attention features、启动
-命令和完整日志。找到 `Using ... attention backend`，若是 FlashAttention 还记录版本。
-
-### 实验 B：单变量改变选择条件
-
-固定模型和 GPU，分别改变 KV dtype、显式 block size、sliding window 或 non-causal 需求。记录
-选中的 backend 与 rejection reason。显式 backend 无效应失败；自动模式才允许选下一候选。
-
-### 实验 C：对照三种 batch composition
-
-分别构造 prefill-heavy、decode-heavy 和 mixed workload，同时记录 `query_start_loc`、
-`seq_lens`、tokens/step、backend 和 graph mode。不要把不同 workload 的 kernel 时间直接比较
-成一个无条件排名。
-
-### 实验 D：只打印一个小批次的地址
-
-在调试分支输出 request order、positions、manager IDs、kernel block table 和 slot mapping，
-逐 token 手算。禁止在正式热路径长期保留 `.cpu()`、`.tolist()` 或大表日志。
-
-### 实验 E：Profiler 观察写与读
-
-在稳态 step 中区分 KV cache update kernel 与 attention kernel，确认顺序和 shape。至少重复三次，
-报告中位数，并把 scheduler、其他模型层和采样时间从 attention 结论中分离。
+- **核对真实 backend 与拒绝日志**：模型加载后默认 `INFO` 日志通过 `log_layer_backends()`（`vllm/model_executor/model_loader/utils.py`、`vllm/model_inspection.py`）打印 `Backends selected for <Model> (...)`；开启 `VLLM_LOGGING_LEVEL=DEBUG` 即可查看 `get_attn_backend_cls()` 输出的全部候选与拒绝原因（FlashAttention 路径同时记录 `fa_version`）。
+- **单变量筛选矩阵**：固定模型和 GPU，每次仅改变 KV dtype、显式 `--block-size`、sliding window 或 non-causal，验证自动模式按优先级顺延回退、显式指定不兼容时严格失败。
+- **对照三种 batch 形态**：分别跑 prefill-heavy、decode-heavy 与 mixed workload，记录 `query_start_loc`、`seq_lens`、tokens/step、backend 和 CUDA Graph 模式，不拿不同负载的单次延迟直接比较优劣。
+- **小批次地址手算核对**：在临时调试分支打印小批次的 request order、`positions`、manager IDs、kernel block table 与 `slot_mapping` 逐 token 复算（切忌在正式热路径保留 `.cpu()` 或 `.tolist()`）。
+- **Profiler 观察写与读**：在稳态 step 中标出 KV update kernel（如 `reshape_and_cache_flash`）与 attention kernel 的顺序和 shape，至少重复三次取中位数并剥离非 attention 开销。
 
 ## 6.23 常见误解修正
 
-> **本节先看：** 本节要回答：**常见误解修正**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+下面整理初学者最容易踩坑的十二条误解，读完后可对照检验自己是否真正分清了各层边界：
 
-### 误解 1：PagedAttention 就是 `class PagedAttention`
+| 常见误解 | 事实修正 |
+|---|---|
+| PagedAttention 就是 `class PagedAttention` | 当前 NVIDIA FlashAttention 等主流路径不经 `ops/paged_attn.py`，仍通过 `block_table` 消费分页 KV |
+| PagedAttention 与 FlashAttention 二选一 | 前者是分页地址组织契约，后者是 attention 计算实现；`flash_attn_varlen_func()` 直接接收分页 K/V 与 `block_table` |
+| Block table 决定谁拥有哪个 block | 所有权、复用与回收全部由第 05 章的 Scheduler / KV Cache Manager 决定；Worker 侧 block table 只物化分配结果 |
+| Slot mapping 和 block table 是同一个 tensor | `slot_mapping` 是按本轮展平 token 排列的一维写地址；`block_table` 是按请求和逻辑块排列的二维读目录 |
+| 物理 block 不连续会打乱 token 顺序 | 逻辑 block 下标决定访问顺序，物理 block ID 只改变各段数据在显存中的存放位置 |
+| Block ID 0 与 slot -1 都表示“跳过” | `0` 是保留 null block 的合法 block ID；`-1`（`PAD_SLOT_ID`）才是跳过 token KV 写入的哨兵值 |
+| Manager block size 必须等于 kernel block size | 满足布局与 stride 约束时，`AttentionGroup` 可在 backend 边界将 manager block 拆成更细的 kernel block，持久表不变 |
+| 同一轮只能全是 prefill 或全是 decode | Continuous Batching 可把两者混在同一 ragged batch 中，能否合法或高效执行取决于 backend 能力与 CUDA Graph 模式 |
+| 装了 FlashAttention 就一定会选它 | 平台优先级和全部能力条件共同决定结果，包能导入只是最低门槛 |
+| 显式指定的 backend 不兼容时会自动回退 | CUDA 选择器对显式指定的 backend 严格校验并直接抛错；只有自动模式才会顺延尝试下一候选 |
+| `query_start_loc` 就是每个请求的序列长度 | 它是展平 query 的累计起始下标；请求可见的总 KV 长度由 `seq_lens` 给出 |
+| 历史 PagedAttention 文档等于当前所有执行路径 | 历史文档适合学习算法与 CUDA 线程组织，当前可达路径必须从 selector、日志与具体 backend 源码确认 |
 
-不对。当前 NVIDIA FlashAttention 路径不经过这个 helper，也能通过 block table 使用分页 KV。
+## 6.24 源码追踪与思考题
 
-### 误解 2：PagedAttention 与 FlashAttention 二选一
+建议在第二遍阅读时结合上游源码完成下面七道练习与设计思考题，把概念重新落回调用链与工程取舍：
 
-不对。一个描述分页地址组织，一个描述 attention 实现；当前 FlashAttention 调用可直接接收
-paged K/V 与 block table。
+1. **手算完整读写路径与拆页方向**：设 $B_{\mathrm{mgr}}=32$、$B_{\mathrm{ker}}=16$，请求 manager IDs 为 `[5, 9]`，scheduled positions 为 `[30, 31, 32, 33]`。先按 manager 表算四个写 slot，再在连续拆页布局下展开 kernel 读表核对二者重合；分别定位 `_compute_slot_mappings_kernel`（`vllm/v1/worker/gpu/block_table.py`）与 `AttentionGroup.map_to_kernel_block_table`（`vllm/v1/worker/utils.py`），解释为什么不在 `append_block_ids()` 时提前展开，以及若反过来允许 allocation block 小于 kernel block 会在地址映射与所有权管理上遇到什么麻烦。
+2. **证明 batch row 与 request state row 不同**：从 `BlockTables.gather_block_tables()`（`vllm/v1/worker/gpu/block_table.py`）追踪 `idx_mapping`，解释当 batch 内请求顺序变化时，为什么不能直接把持久表前 `num_reqs` 行交给模型。
+3. **追踪 metadata 复用门控与 CUDA Graph 地址约束**：从 `build_attn_metadata()`（`vllm/v1/worker/gpu/attn_utils.py`）定位 `cached_metadata` 的 `reuse_key` 与 `MambaSpec` 门控（再对照 `vllm/v1/worker/cpu/attn_utils.py` 少了哪些分支）；同时思考如果 block table 每轮重新分配新 tensor，会对 CUDA Graph capture/replay 造成什么影响。
+4. **贯通模型层到 FlashAttention kernel 与写入依赖**：依次定位 `Attention.forward -> unified_kv_cache_update -> FlashAttentionImpl.do_kv_cache_update -> unified_attention_with_output -> FlashAttentionImpl.forward -> FA4DenseAttentionKernel -> flash_attn_varlen_func`，在每一跳标出 Q/K/V、KV cache、`slot_mapping`、`block_table` 和 metadata 的来源，并解释为什么 `forward_includes_kv_cache_update = True` 的 backend 不需要 `kv_cache_dummy_dep`。
+5. **构造 backend rejection 表**：任选一个目标模型和 GPU 配置，列出 `_get_backend_priorities()` 返回的前五个候选，对照 `validate_configuration()` 记录每个候选通过或被淘汰的具体原因。
+6. **多组 `slot_mapping` 对齐与前缀共享读写边界**：当两个 KV cache group 使用不同的 kernel block size 时，系统如何保持同一条展平 token batch 的多组 `slot_mapping` 对齐？当 prefix sharing 让多个请求指向同一物理 block 时，为什么 attention 读天然安全，而继续往尾部写入必须遵守第 05 章的写权限或 CoW 规则？
+7. **二维块表取舍与历史文档版本边界**：如果把二维固定宽度的 block table 压缩成变长一维数组，能省多少内存、又会怎样影响 kernel 索引成本？再阅读 `docs/design/paged_attention.md`，用 `rg` 搜索其中符号在当前源码中的调用点，将结论划为“算法仍成立”“接口已变化”“默认可达性依配置而定”三类。
 
-### 误解 3：Block table 决定谁获得 block
+## 6.25 调试清单
 
-不对。所有权和分配由 Scheduler/KV Cache Manager 决定；Worker block table 物化并消费结果。
+线上或开发时遇到 attention 输出异常、NaN 或非法访存，按“先跨模块契约、后微观 kernel 索引”的顺序逐项排查，通常比直接猜 CUDA 代码高效得多：
 
-### 误解 4：Slot mapping 和 block table 是同一个 tensor
+1. 固定 source commit、模型、实际选中的 backend 与启动参数。
+2. 检查 request 顺序、`idx_mapping` 与 block table 行对齐。
+3. 区分持久 manager 表与 kernel 读表，核对拆页倍数 $\kappa$ 与 `kernel_block_stride`。
+4. 挑少量 positions 手算 `slot_mapping` 并对照日志。
+5. 确认 padding token 与非本地 DCP token 的 slot 均为 `PAD_SLOT_ID = -1`。
+6. 检查 `query_start_loc[-1]`、`num_actual_tokens` 与张量切片范围是否一致。
+7. 检查 `seq_lens` 是否等于已有历史加上本轮 scheduled tokens。
+8. 核对 KV cache 的 shape、layout、stride、dtype 和量化 scale。
+9. 确认正在读的源码就是日志中实际运行的 backend（开启 `VLLM_LOGGING_LEVEL=DEBUG` 核实）。
+10. 最后再进入具体 kernel 的 thread/warp 级索引排查。
 
-不对。前者按本轮 flat token 给写地址，后者按请求逻辑 block 给读地址目录。
+## 6.26 本章源码索引
 
-### 误解 5：物理 block 不连续会打乱 token 顺序
-
-不会。逻辑 block index 决定访问顺序，物理 ID 只改变每段数据的位置。
-
-### 误解 6：Block ID 0 与 slot -1 都表示跳过
-
-不对。0 是保留 null block 的合法 block ID，-1 是不执行 token cache write 的 sentinel。
-
-### 误解 7：Manager block size 必须等于 kernel block size
-
-不一定。当前可在 `AttentionGroup` 边界生成更细的 kernel 表；持久 manager 表不会
-因此展开。是否能转换还取决于 cache view 与 stride，不能只检查整数倍。
-
-### 误解 8：同一轮只能全是 prefill 或全是 decode
-
-不对。Continuous Batching 可以形成 ragged mixed batch，backend 能力和 graph 模式决定哪些组合
-可高效或可合法执行。
-
-### 误解 9：安装了 FlashAttention 就一定会选它
-
-不对。平台优先级和全部能力条件共同决定选择，导入成功只是一个必要条件。
-
-### 误解 10：显式 backend 不支持时会自动回退
-
-当前 CUDA 选择器对显式候选严格校验并抛错。想允许选择器挑选其他 backend，应使用 auto。
-
-### 误解 11：`query_start_loc` 就是每个请求的 sequence length
-
-不对。它是扁平 query 的累计边界；总 KV 可见长度由 `seq_lens` 描述。
-
-### 误解 12：历史 PagedAttention 文档等于当前所有 kernel
-
-不对。历史文档用于理解算法与 CUDA 组织，当前可达路径必须从 selector 和 backend 实现重新
-确认。
-
-## 6.24 源码追踪练习
-
-> **本节先看：** 本节要回答：**源码追踪练习**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
-
-### 练习 1：手算完整写入路径
-
-设 manager block size 32、kernel block size 16、请求 manager IDs 为 `[5,9]`，scheduled
-positions 为 `[30,31,32,33]`。先按 manager 表计算四个写 slot；再在连续可拆页的教学
-布局中展开 kernel 读表，证明地址相同。最后分别定位 MRV2
-`_compute_slot_mappings_kernel` 与 `AttentionGroup.map_to_kernel_block_table`，
-解释为什么不能把两个转换都放进 append 路径。
-
-### 练习 2：证明 batch row 与 request state row 不同
-
-从 MRV2 `gather_block_tables()` 追踪 `idx_mapping`，解释为什么 scheduler 或 runner 改变 batch
-顺序时不能直接把持久表前 `num_reqs` 行交给模型。
-
-### 练习 3：追踪 metadata 的共享
-
-从 `build_attn_metadata()`（`vllm/v1/worker/gpu/attn_utils.py:503`）里的 `CommonAttentionMetadata(...)` 开始，
-找出 `cached_metadata` 的 key、`supports_update_block_table` 快速路径和 layer name 映射；再对照 CPU 版（`vllm/v1/worker/cpu/attn_utils.py:246`）
-有哪些差别（例如 CPU 版没有 `for_cudagraph_capture` 分支）。
-
-### 练习 4：从模型层追到 FlashAttention kernel API
-
-依次定位：
-
-```text
-Attention.forward
--> unified_kv_cache_update
--> FlashAttentionImpl.do_kv_cache_update
--> unified_attention_with_output
--> FlashAttentionImpl.forward
--> FA4DenseAttentionKernel.__call__ / kernel
--> flash_attn_varlen_func
-```
-
-在每一层记录 Q/K/V、KV cache、slot mapping、block table 和 metadata 从哪里取得。
-
-### 练习 5：构造 backend rejection 表
-
-任选当前机器的模型配置，列出 CUDA platform 前五个候选。对每个候选调用或人工核对
-`validate_configuration()`，不要只写最终选中项，要保存所有拒绝原因。
-
-### 练习 6：判断材料是否过时
-
-阅读 `docs/design/paged_attention.md`，找出它讲解的 kernel symbol，再用 `rg` 搜索当前调用点。
-将结论分成“算法仍成立”“接口已变化”“当前默认可达性需按配置判断”三类。
-
-## 6.25 设计题
-
-> **本节先看：** 下面先给出“设计题”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
-
-1. 如果 block table 每轮都重新分配 tensor，会怎样影响 CUDA Graph capture/replay？
-2. 若允许 allocation block 小于 kernel block，地址映射和所有权模型会遇到什么问题？
-3. 若两个 cache group 使用不同 kernel block size，怎样保持同一 flat token batch 的多组 slot
-   mapping 对齐？
-4. 若 backend 在 forward 内完成 KV update，怎样向编译器表达写后读副作用？
-5. 若将 block table 压缩为变长结构，能省多少 metadata，又会怎样改变 kernel 索引成本？
-6. 当 prefix sharing 让多请求引用同一 block 时，为什么 attention 读是安全的，而尾部继续写需要
-   第 05 章的写权限或 CoW 约束？
-
-## 6.26 调试清单
-
-发现 attention 输出错误或非法访存时，按以下顺序缩小范围：
-
-1. 固定 source commit、模型、backend 与启动参数。
-2. 验证 request order、`idx_mapping` 和 block table row 对齐。
-3. 区分持久 manager 表与 backend kernel 表，验证展开倍数及实际 kernel-block stride。
-4. 对少量 positions 手算 slot mapping。
-5. 检查 padding token 是否为 `PAD_SLOT_ID`。
-6. 检查 `query_start_loc[-1]`、实际 token 数和 tensor slice 是否一致。
-7. 检查 `seq_lens` 是否包含本轮 scheduled tokens。
-8. 检查 KV cache shape、layout、stride、dtype 和 quant scales。
-9. 确认所读源码就是日志中实际选择的 backend。
-10. 最后再进入 kernel 的 thread/warp 级索引。
-
-```mermaid
-flowchart TD
-    WRONG["wrong output or illegal access"] --> ROW["request row mapping"]
-    ROW --> EXP["AttentionGroup mapping ratio and stride"]
-    EXP --> SLOT["slot mapping hand calculation"]
-    SLOT --> RAG["ragged lengths and padding"]
-    RAG --> LAYOUT["cache shape, stride, dtype"]
-    LAYOUT --> ACTUAL["actual selected backend"]
-    ACTUAL --> KERNEL["kernel-level debugging"]
-```
-
-> **读图方法：** 这张图用于压缩“调试清单”的整体关系。先从上向下找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
-
-这个顺序先验证跨模块契约，再验证微观并行索引，通常比直接在 CUDA 源码中猜原因更有效。
-
-## 6.27 本章源码索引
-
-> **本节先看：** 本节要回答：**本章源码索引**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+按阅读顺序把本章涉及的关键源码、设计文档与测试归类如下，便于翻查和复验。
 
 ### 模型层与统一 op
 
-> **本节先看：** 下面先给出“模型层与统一 op”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+这一组文件构成模型代码调用 attention 的稳定入口：
 
-- `vllm/model_executor/layers/attention/attention.py`
-  - `Attention.__init__`
-  - `Attention.forward`
-  - `get_attention_context`
-  - `unified_kv_cache_update`
-  - `unified_attention_with_output`
+- `vllm/model_executor/layers/attention/attention.py`：`Attention.__init__`、`Attention.forward`、`get_attention_context`、`unified_kv_cache_update`、`unified_attention_with_output`
 
 ### Backend 接口与选择
 
-> **本节先看：** 下面先给出“Backend 接口与选择”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+这一组文件定义 backend 四对象契约、KV dtype 扩展、动态注册、能力过滤与选型日志：
 
-- `vllm/v1/attention/backend.py`
-  - `AttentionBackend`
-  - `CommonAttentionMetadata`
-  - `AttentionCGSupport`
-  - `AttentionMetadataBuilder`
-  - `AttentionImplBase`
-  - `AttentionImpl`
-- `vllm/v1/attention/selector.py`
-  - `AttentionSelectorConfig`
-  - `get_attn_spec_kind`
-  - `get_attn_backend`
-  - `_cached_get_attn_backend`
-- `vllm/v1/attention/backends/registry.py`
-  - `AttentionBackendEnum`
-  - backend override/registration machinery
-- `vllm/platforms/cuda.py`
-  - `_get_backend_priorities`
-  - `CudaPlatform.get_valid_backends`
-  - `CudaPlatform.get_attn_backend_cls`
+- `vllm/v1/attention/backend.py`：`AttentionBackend`（含 `supports_head_size_v`、`supports_kv_cache_update_bypass`、`validate_configuration`）、`CommonAttentionMetadata`、`AttentionCGSupport`、`AttentionMetadataBuilder`、`AttentionImplBase`、`AttentionImpl`
+- `vllm/v1/attention/selector.py`：`AttentionSelectorConfig`、`get_attn_spec_kind`、`get_attn_backend`、`_cached_get_attn_backend`
+- `vllm/v1/attention/backends/registry.py`：`AttentionBackendEnum`、`register_backend`
+- `vllm/config/cache.py`：`KVCacheDTypeHandler`、`register_kv_cache_dtype`、`is_known_kv_cache_dtype`
+- `vllm/platforms/cuda.py`：`_get_backend_priorities`、`CudaPlatformBase.get_valid_backends`、`CudaPlatformBase.get_attn_backend_cls`
+- `vllm/model_executor/model_loader/utils.py`、`vllm/model_inspection.py`：`log_layer_backends`、`collect_layer_backends`、`format_layer_backends`
 
 ### Block table 与 slot mapping
 
-> **本节先看：** 下面先给出“Block table 与 slot mapping”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+这一组文件实现持久块表、UVA 暂存写入、滑窗置零、slot mapping 和 backend 边界拆页：
 
-- `vllm/v1/kv_cache_interface.py`
-  - `get_block_table_width`（#63373 把它从已删除的 MRV1 `block_table.py` 搬到这里）
-- `vllm/v1/worker/gpu/block_table.py`
-  - `BlockTables.append_block_ids`
-  - `BlockTables.apply_staged_writes`
-  - `BlockTables.gather_block_tables`
-  - `BlockTables.get_dummy_block_tables`
-  - `BlockTables.compute_slot_mappings`
-  - `_gather_block_tables_kernel`
-  - `_compute_slot_mappings_kernel`
-- `vllm/v1/worker/gpu/buffer_utils.py`
-  - `StagedWriteTensor.apply_write`
-  - `FusedStagedWriter.apply`
-  - `_num_write_chunks`
-  - `_apply_write_kernel`
-- `vllm/v1/kv_cache_interface.py`
-  - `SlidingWindowSpec.num_retained_tokens`
-  - `is_quantized_kv_cache`
-- `vllm/v1/attention/backends/utils.py`
-  - `compute_mm_prefix_ranges`
-- `vllm/v1/worker/gpu/model_states/default.py`
-  - `DefaultModelState.prepare_attn`（调用 `compute_mm_prefix_ranges`）
-- `vllm/v1/worker/cpu/model_states/default.py`
-  - `DefaultModelState.prepare_attn`（`:135`，同样调用 `compute_mm_prefix_ranges`）
-- `vllm/config/cache.py`
-  - `register_kv_cache_dtype`
-  - `is_known_kv_cache_dtype`
-
-- `vllm/v1/worker/utils.py`
-  - `AttentionGroup.create_metadata_builders`
-  - `AttentionGroup.map_to_kernel_block_table`
-  - `AttentionGroup.map_kv_cache_to_kernel_blocks`
-  - `AttentionGroup.build_metadata`
-  - `prepare_kernel_block_sizes`
-  - `map_kv_caches_to_kernel_blocks`
+- `vllm/v1/kv_cache_interface.py`：`get_block_table_width`、`KVCacheGroup.sliding_window_reach`、`is_quantized_kv_cache`、`create_kv_cache_views`
+- `vllm/v1/core/single_type_kv_cache_manager.py`：`SlidingWindowManager.sliding_window_reach`
+- `vllm/v1/worker/gpu/block_table.py`：`make_slot_mappings`、`BlockTables`（`append_block_ids`、`apply_staged_writes`、`gather_block_tables`、`get_dummy_block_tables`、`clear_input_block_tables`、`compute_slot_mappings`）、`_gather_block_tables_kernel`、`_compute_slot_mappings_kernel`
+- `vllm/v1/worker/cpu/block_table.py`：`CPUBlockTables`
+- `vllm/v1/worker/gpu/buffer_utils.py`：`UvaBuffer`、`NonUvaBuffer`、`UvaBufferPool`、`StagedWriteTensor.apply_write`、`FusedStagedWriter.apply`、`_num_write_chunks`、`_apply_write_kernel`
+- `vllm/v1/worker/utils.py`：`AttentionGroup`（`create_metadata_builders`、`map_to_kernel_block_table`、`map_kv_cache_to_kernel_blocks`、`build_metadata`）、`prepare_kernel_block_sizes`、`map_kv_caches_to_kernel_blocks`
 
 ### Model Runner metadata
 
-> **本节先看：** 下面先给出“Model Runner metadata”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+这一组文件连接调度输出、输入批次准备和逐 group 的 metadata 构造：
 
-- `vllm/v1/worker/gpu/model_runner.py`
-  - MRV2 `prepare_attn`
-  - MRV2 block table gather 与 slot mappings
-- `vllm/v1/worker/gpu/attn_utils.py`
-  - `init_attn_backend`
-  - `init_kv_cache`
-  - `build_attn_metadata`
+- `vllm/v1/worker/gpu/model_runner.py`：`GPUModelRunner.prepare_inputs`、`prepare_attn`
+- `vllm/v1/worker/gpu/input_batch.py`：`_prepare_pos_seq_lens_kernel`
+- `vllm/v1/worker/gpu/attn_utils.py`：`init_attn_backend`、`init_kv_cache`、`build_attn_metadata`
+- `vllm/v1/worker/gpu/model_states/default.py`：`DefaultModelState.add_request`、`prepare_attn`
+- `vllm/v1/worker/cpu/standalone_model_runner.py`、`vllm/v1/worker/cpu/attn_utils.py`、`vllm/v1/worker/cpu/model_states/default.py`：CPU 侧同构的 `prepare_attn` 与 `build_attn_metadata`
+- `vllm/v1/attention/backends/utils.py`：`compute_mm_prefix_ranges`、`build_doc_range_segments`
 
-### 当前 FlashAttention 示例
+### 当前 FlashAttention 与 Triton 示例
 
-> **本节先看：** 下面先给出“当前 FlashAttention 示例”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+这一组文件给出具体的 KV 读写、FA4 包装、DCP 合并与 Triton online softmax 实现：
 
-- `vllm/v1/attention/backends/flash_attn.py`
-  - `FlashAttentionBackend`
-  - `FlashAttentionMetadata`
-  - `FlashAttentionMetadataBuilder`
-  - `FlashAttentionImpl.forward`
-  - `FlashAttentionImpl.do_kv_cache_update`
-  - `FA4DenseAttentionKernel.__call__` / `kernel`
-  - `FlashAttentionImpl._forward_with_dcp`
+- `vllm/v1/attention/backends/flash_attn.py`：`FlashAttentionBackend`、`FlashAttentionMetadata`、`FlashAttentionMetadataBuilder`、`FlashAttentionImpl`（`do_kv_cache_update`、`forward`、`_forward_with_dcp`）、`FA4DenseAttentionKernel`
+- `vllm/v1/attention/ops/triton_attention_helpers.py`、`vllm/v1/attention/ops/triton_unified_attention.py`：`softmax_step` 与 `reduce_segments`
+- `csrc/cache_kernels.cu`：`reshape_and_cache_flash_kernel_asym`（K/V 维度不对称时的写入内核）
 
-### 历史与特定路径
+### 特定路径、设计文档与关键测试
 
-> **本节先看：** 下面先给出“历史与特定路径”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+这一组文件用于对照特定平台 helper、官方设计说明和自动化测试：
 
-- `vllm/v1/attention/ops/paged_attn.py`
-  - `PagedAttention.split_kv_cache`
-  - `PagedAttention.write_to_paged_cache`
-- `vllm/v1/attention/backends/rocm_attn.py`
-  - 当前 Python helper 调用点
-- `docs/design/paged_attention.md`
-  - 历史 CUDA kernel 教程，必须带版本边界阅读
-- `docs/design/attention_backends.md`
-  - backend 设计说明
+- `vllm/v1/attention/ops/paged_attn.py`、`vllm/v1/attention/backends/rocm_attn.py`：`PagedAttention.split_kv_cache`、`write_to_paged_cache` 及其 ROCm 调用点
+- `docs/design/paged_attention.md`、`docs/design/attention_backends.md`：历史 CUDA kernel 教程（须带版本边界阅读）与 backend 设计说明
+- `tests/v1/worker/test_gpu_block_table.py`、`tests/kernels/attention/test_attention_selector.py`、`tests/v1/attention/test_backend_per_kind.py`、`tests/v1/e2e/general/test_attention_backend_per_kind.py`、`tests/v1/attention/test_cuda_backend_probe_errors.py`
 
-### 关键测试
+## 6.27 与前后章节的接口
 
-> **本节先看：** 下面先给出“关键测试”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
-
-- `tests/v1/worker/test_gpu_block_table.py`
-- `tests/kernels/attention/test_attention_selector.py`
-- `tests/v1/attention/test_backend_per_kind.py`
-- `tests/v1/e2e/general/test_attention_backend_per_kind.py`
-- `tests/v1/attention/test_cuda_backend_probe_errors.py`
-
-## 6.28 与前后章节的接口
-
-第 05 章交给本章的是：
-
-```text
-request -> manager block IDs -> ownership and lifetime
-```
-
-本章增加：
-
-```text
-manager IDs
--> kernel block table
--> per-token slot mapping
--> backend metadata
--> paged KV write and attention read
-```
+第 05 章交给本章的是“请求拥有哪些 manager block ID 及其生命周期”；本章把这些 ID 翻译成 GPU 可直接
+消费的读写地址与 backend metadata，再交给下一章的完整执行栈：
 
 ```mermaid
 flowchart LR
-    C5["Chapter 5: allocate and own pages"] --> C6["Chapter 6: address and consume pages"]
-    C6 --> C7["Chapter 7: execute the whole model step"]
-    C7 --> C8["Chapter 8: compile and replay execution"]
-    C6 --> C9["Chapter 9: distribute context and attention"]
+    C5["Ch05: allocate & own manager blocks"] --> C6["Ch06: address & consume paged KV"]
+    C6 --> C7["Ch07: full Model Runner step & sampling"]
+    C7 --> C8["Ch08: torch.compile & CUDA Graph"]
+    C6 --> C9["Ch09: distributed TP/PP/PCP/DCP attention"]
 ```
 
-> **读图方法：** 这是“与前后章节的接口”的流程图。先从左向右只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
-
-第 07 章将把 attention 放回完整 Model Runner：输入准备、模型 forward、logits、采样和输出如何
-形成一次 worker step。第 08 章解释持久 buffer、opaque op 和 CUDA Graph；第 09 章解释 TP、
-PP、DCP/PCP 下 block table、Q/K/V 与 softmax 状态怎样分布。
+> **读图方法：** 从左向右看本章在全书中的承上启下作用：第 05 章管“块归谁”，本章管“怎么按块读写并选出
+> backend”；后续第 07 章把 attention 放回完整推理步，第 08 章展开持久缓冲与 CUDA Graph，第 09 章展开
+> 多卡并行下的 block table 与 LSE 合并。
 
 ## 本章小结
 
-PagedAttention 的核心不是某个固定函数名，而是保持以下契约：
+PagedAttention 不是某一个固定的类或 CUDA kernel，而是一套跨越地址、元数据与算子边界的稳定契约：
 
-1. 请求的 token 顺序是逻辑连续的，物理 KV pages 可以不连续；
-2. 持久 manager 表保存分配 ID，backend kernel 表在需要时另外生成；
-3. 页内 offset 与物理 block ID 共同形成 flat cache slot；
-4. `AttentionGroup` 按实际布局与 stride 把 allocation block 映射为 kernel blocks；
-5. block table 服务历史读取，slot mapping 服务本轮 K/V scatter write；
-6. `query_start_loc` 与 `seq_lens` 描述 Continuous Batching 的 ragged query/context；
-7. Model Runner 先生成 common metadata，再由 backend builder 转换；
-8. `Attention` 层通过 forward context 和统一 custom op 隔离模型代码与 backend；
-9. backend 选择是平台候选排序与完整能力过滤，且可按 cache kind 覆盖；
-10. 当前 FlashAttention 路径先按 slot mapping 写缓存，再把 block table 传给 varlen attention；
-11. `vllm/v1/attention/ops/paged_attn.py` 是特定 helper，不是判断是否分页的唯一标准；
-12. 分页改变地址，不应改变逻辑 attention 数学结果。
+1. **逻辑连续、物理分页**：逻辑位置经 `pos // B_blk` 查 `block_table` 得物理块号、加 `pos % B_blk` 得展平 `slot`（token 槽位而非字节地址）；分页只改地址，不改 attention 数学结果。
+2. **读写路径分离**：本轮新 K/V 按一维 `slot_mapping`（`-1` 跳过写入）scatter 落盘；历史 K/V 按二维 `block_table`（`0` 为保留 null block）分页读取；持久表始终保存 manager 粒度，必要时在 `AttentionGroup` 边界按 stride 约束展开为 kernel 读表。
+3. **持久缓冲与安全护栏**：GPU 侧经 `StagedWriteTensor` / `FusedStagedWriter` 增量提交，在 `gather_block_tables()` 按本步 `idx_mapping` 收集行、清零 `_num_dirty_rows` 旧行，并对滑窗组屏蔽窗口左侧整块。
+4. **Ragged 公共元数据**：`query_start_loc` 与 `seq_lens` 紧凑刻画混批请求边界；Model Runner 先构造 `CommonAttentionMetadata`，再经各 backend builder 翻译成专用 metadata 并经 `ForwardContext` 与统一 custom op 注入 `Attention` 层。
+5. **声明式选型与真实路径**：`AttentionBackend`、`AttentionMetadataBuilder`、`AttentionMetadata`、`AttentionImpl` 四权分立；自动选型按平台优先级排序并逐项能力过滤（显式指定严格校验、支持 per-kind 覆盖）；当前 NVIDIA `FlashAttentionBackend` 先独立写缓存、再零拷贝变换 `[B, H, N, C]` 视图并把 `block_table` 传给 `flash_attn_varlen_func()`。
+6. **区分契约与特定 helper**：`vllm/v1/attention/ops/paged_attn.py` 仅服务于特定 ROCm 路径，判断分页 KV 是否启用应核对所选 backend 的布局、metadata 与 kernel 接口。
 
-本章正文、30 余幅源码流程/地址图、教学模型、实验说明和 15 个 CPU 测试已经完成，
-`content_complete=true`。当前机器没有可用的 vLLM NVIDIA GPU runtime，无法执行上游 CUDA
-block-table tests、真实 backend probe、kernel trace 和数值对照，因此
-`runtime_verified=false`，状态保持 `draft`。
+本章正文、源码流程图、教学模型、实验说明和 15 个 CPU 单元测试已完成，`content_complete=true`。
+当前机器没有可用的 vLLM NVIDIA GPU runtime，无法执行上游 CUDA block-table 测试、真实 backend probe、
+kernel trace 与数值对照，因此 `runtime_verified=false`，状态保持 `draft`。
 
 ## 第一遍自检
 
-先用自己的话回答下面三个问题，再展开线索。前面的源码追踪题和设计题留作第二遍
-阅读；不需要第一次就掌握所有硬件与功能分支。
+先合上正文，用自己的话回答下面三个问题，再展开线索核对；6.24 的深题留到第二遍。
 
-1. 块大小为 4、块表为 `[2,5,3]`，逻辑位置 5 对应哪个物理 slot？为什么它还不是字节地址？
-2. 两个请求本轮分别算 1 和 3 个 token，query_start_loc 应是什么？交换请求顺序时还要同步哪些数据？
-3. slot mapping 中的 -1 与 block table 中的 0 能当作同一种“空值”吗？
+1. 块大小为 4、块表为 `[2, 5, 3]`，逻辑位置 5 对应哪个物理 slot？为什么它还不是字节地址？
+2. 两个请求本轮分别算 1 和 3 个 token，`query_start_loc` 应是什么？交换请求顺序时还要同步哪些数据？
+3. `slot_mapping` 中的 `-1` 与 `block_table` 中的 `0` 能当作同一种“空值”吗？
 
 <details>
 <summary>答题线索</summary>
 
-1. 位置 5 在逻辑块 1，查到物理块 5，偏移为 1，因此 slot 为 21；字节寻址还需要布局、stride 和元素大小。
-2. 边界是 `[0,1,4]`。请求顺序、positions、sequence lengths、块表行和采样状态的映射都必须一致。
-3. -1 表示跳过该 token 的缓存写入；0 是保留 null block 的合法块 ID，仍用于占位或特定状态寻址。
+1. 位置 5 在逻辑块 `5 // 4 = 1`，查表得物理块 5，页内偏移 `5 % 4 = 1`，因此 `slot = 5 * 4 + 1 = 21`；
+   字节寻址还需要结合 cache 布局、stride 和元素字节数。
+2. 边界是 `[0, 1, 4]`。交换请求顺序时，`idx_mapping`、`positions`、`seq_lens`、block table 行以及采样
+   状态映射都必须同步保持一致。
+3. 不能。`-1`（`PAD_SLOT_ID`）表示跳过该 token 的 KV 写入；`0` 是保留 null block 的合法块 ID，用于安全
+   占位或特定状态寻址。
 
 </details>
-

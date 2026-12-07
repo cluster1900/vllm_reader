@@ -69,10 +69,19 @@ class ModeTest(unittest.TestCase):
             mode.runtime_modes(), frozenset((GraphMode.FULL, GraphMode.PIECEWISE))
         )
 
-    def test_backend_support_can_downgrade_full(self):
+    def test_mixed_full_with_never_support_raises_value_error(self):
+        for piecewise_available in (True, False):
+            with self.assertRaises(ValueError):
+                resolve_graph_mode(
+                    GraphMode.FULL,
+                    AttentionGraphSupport.NEVER,
+                    piecewise_available=piecewise_available,
+                )
+
+    def test_decode_full_with_never_support_downgrades(self):
         self.assertEqual(
             resolve_graph_mode(
-                GraphMode.FULL,
+                GraphMode.FULL_AND_PIECEWISE,
                 AttentionGraphSupport.NEVER,
                 piecewise_available=True,
             ),
@@ -80,8 +89,42 @@ class ModeTest(unittest.TestCase):
         )
         self.assertEqual(
             resolve_graph_mode(
-                GraphMode.FULL,
+                GraphMode.FULL_AND_PIECEWISE,
                 AttentionGraphSupport.NEVER,
+                piecewise_available=False,
+            ),
+            GraphMode.NONE,
+        )
+        self.assertEqual(
+            resolve_graph_mode(
+                GraphMode.FULL_DECODE_ONLY,
+                AttentionGraphSupport.NEVER,
+                piecewise_available=True,
+            ),
+            GraphMode.PIECEWISE,
+        )
+        self.assertEqual(
+            resolve_graph_mode(
+                GraphMode.FULL_DECODE_ONLY,
+                AttentionGraphSupport.NEVER,
+                piecewise_available=False,
+            ),
+            GraphMode.NONE,
+        )
+
+    def test_piecewise_unavailable_strips_piecewise(self):
+        self.assertEqual(
+            resolve_graph_mode(
+                GraphMode.FULL_AND_PIECEWISE,
+                AttentionGraphSupport.ALWAYS,
+                piecewise_available=False,
+            ),
+            GraphMode.FULL_DECODE_ONLY,
+        )
+        self.assertEqual(
+            resolve_graph_mode(
+                GraphMode.PIECEWISE,
+                AttentionGraphSupport.ALWAYS,
                 piecewise_available=False,
             ),
             GraphMode.NONE,
@@ -95,6 +138,15 @@ class ModeTest(unittest.TestCase):
                 piecewise_available=True,
             ),
             GraphMode.FULL_AND_PIECEWISE,
+        )
+        self.assertEqual(
+            resolve_graph_mode(
+                GraphMode.FULL,
+                AttentionGraphSupport.UNIFORM_SINGLE_TOKEN_DECODE,
+                piecewise_available=True,
+                speculative_query_len=2,
+            ),
+            GraphMode.PIECEWISE,
         )
 
 

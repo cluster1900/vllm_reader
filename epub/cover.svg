@@ -34,7 +34,7 @@
   <text x="210" y="2070" font-family="Arial, PingFang SC, sans-serif" font-size="46" fill="#17202a">Engine · Continuous Batching · KV Cache</text>
   <text x="210" y="2145" font-family="Arial, PingFang SC, sans-serif" font-size="46" fill="#17202a">PagedAttention · CUDA Graph · Multi GPU</text>
   <line x1="210" y1="2235" x2="1390" y2="2235" stroke="#2e8b57" stroke-width="6"/>
-  <text x="210" y="2335" font-family="Arial, PingFang SC, sans-serif" font-size="34" fill="#566573">源码基线：5893426b · 2026-09-07</text>
+  <text x="210" y="2335" font-family="Arial, PingFang SC, sans-serif" font-size="34" fill="#566573">源码基线：04493a58 · 2026-12-07</text>
   <text x="210" y="2405" font-family="Arial, PingFang SC, sans-serif" font-size="30" fill="#566573">vLLM Reader Project</text>
 
   <defs>

@@ -63,8 +63,22 @@ class RequestLifecycleTest(unittest.TestCase):
 
     def test_frontend_registers_state_before_core_submission(self):
         demo = LifecycleDemo()
+        observed_registered: list[bool] = []
+        original_add_request = demo.core.add_request
+
+        def spy_add_request(request):
+            is_registered = request.request_id in demo.output_processor.states
+            observed_registered.append(is_registered)
+            self.assertTrue(
+                is_registered,
+                "OutputProcessor must register RequestState before core.add_request runs",
+            )
+            return original_add_request(request)
+
+        demo.core.add_request = spy_add_request
         internal_id = demo.submit("req-1", "介绍 vLLM", max_tokens=1)
 
+        self.assertEqual(observed_registered, [True])
         self.assertIn(internal_id, demo.output_processor.states)
         self.assertIn(internal_id, demo.core.requests)
 

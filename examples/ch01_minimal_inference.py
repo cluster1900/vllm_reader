@@ -230,26 +230,34 @@ def run_demo() -> None:
     vocabulary = ["<bos>", "我", "喜欢", "读", "源码", "学习", "。", "<eos>"]
     model = ToyDecoder()
     token_ids = [0, 1, 2, 3]
-    cached_logits, cache = model.prefill(token_ids)
+    prefill_logits, cache = model.prefill(token_ids)
     full_logits = model.forward_full(token_ids)
-    assert max_abs_diff(cached_logits[-1], full_logits[-1]) < 1e-12
+    prefill_diff = max_abs_diff(prefill_logits[-1], full_logits[-1])
+    assert prefill_diff < 1e-12
 
+    next_token = sample_logits(
+        prefill_logits[-1], temperature=0.8, top_k=4, top_p=0.9, seed=0
+    )
     print("prompt:", " ".join(vocabulary[token_id] for token_id in token_ids))
-    print("prefill cache entries per layer:", len(cache[0]))
+    print(
+        f"prefill: cache entries per layer={len(cache[0])}, "
+        f"max cached/full diff={prefill_diff:.2e}, "
+        f"sampled={next_token}:{vocabulary[next_token]}"
+    )
 
-    for step in range(3):
+    for step in range(1, 4):
+        token_ids.append(next_token)
+        decoded_logits = model.decode_one(next_token, cache)
         recomputed = model.forward_full(token_ids)[-1]
-        difference = max_abs_diff(cached_logits[-1], recomputed)
+        difference = max_abs_diff(decoded_logits, recomputed)
         assert difference < 1e-12
         next_token = sample_logits(
-            cached_logits[-1], temperature=0.8, top_k=4, top_p=0.9, seed=step
+            decoded_logits, temperature=0.8, top_k=4, top_p=0.9, seed=step
         )
         print(
-            f"decode step {step + 1}: max cached/full diff={difference:.2e}, "
+            f"decode step {step}: max cached/full diff={difference:.2e}, "
             f"sampled={next_token}:{vocabulary[next_token]}"
         )
-        token_ids.append(next_token)
-        cached_logits.append(model.decode_one(next_token, cache))
 
     no_cache, cached = attention_score_counts(prompt_tokens=128, generated_tokens=32)
     print(f"QK score count example (P=128, G=32): no-cache={no_cache}, cached={cached}")

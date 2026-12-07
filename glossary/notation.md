@@ -48,7 +48,7 @@
 | $\tau$ | softmax 温度，$\tau>0$ | 无单位 | 旧 $T$（ch01、ch07） |
 | $\mathrm{top\_k}_i$、$\mathrm{top\_p}_i$ | 第 $i$ 行请求的 top-k、top-p 参数；不分行时写 $\mathrm{top\_k}$、$\mathrm{top\_p}$ | 个 / 概率 | 旧 $k_i$、$p_i$（ch01） |
 | $\operatorname{LSE}$、$\operatorname{LSE}_i$ | Log-Sum-Exp：一个 query 对一组 key 的 $\log\sum_j\exp(s_j)$；$\operatorname{LSE}_i$ 是 KV 分片 $i$ 上的值（求和只覆盖该分片的 key，$i$ 是分片序号，不是 query 行号） | 无单位 | 旧 ch09 的 $L$、$L_i$；ch06、ch09 都按这个含义使用 |
-| $\mathcal H(x)$ | top-$k$ 熵（ch07 §7.22.1 的 FLy 判定） | 无单位 | 旧 $H(x)$ |
+| $\mathcal H(x)$ | 归一化 top-$k$ 熵（范围 $[0,1]$，ch07 §7.22.1 的 FLy 判定） | 无单位 | 旧 $H(x)$ |
 | $\theta$ | RoPE 的旋转角 | 弧度 | ch01 的 RoPE 公式；全书只有这一个 $\theta$，因此不再列入第 3 节的局部字母 |
 | $\eta_i$ | 第 $i$ 个 block 的链式 hash，$\eta_i=\operatorname{hash}(\eta_{i-1},\mathrm{tokens}_i,\dots)$；图里写 `hash_i` | | 旧 $H_i$（ch05） |
 | $(\cdot)^{\top}$ | 转置 | | 旧 `\mathsf{T}` 与 `K^T` |
@@ -65,7 +65,7 @@ $n_{\mathrm{users}}$、$n_{\mathrm{GPU}}$，不写 $N_{\dots}$。
 | $N_{\mathrm{target}}$、$N_{\mathrm{tokens}}$ | 请求这一步要算到的目标 token 数；请求当前已知的 token 总数（`num_tokens`） | ch04 |
 | $N_{\mathrm{computed}}$、$N_{\mathrm{new}}$ | 已计算的 token 数（`num_computed_tokens`）；本步新调度的 token 数，$N_{\mathrm{new}}=N_{\mathrm{target}}-N_{\mathrm{computed}}$ | ch04、ch08 |
 | $N_{\mathrm{placeholders}}$、$N_{\mathrm{in\ flight}}$、$N_{\mathrm{confirmed}}$、$N_{\mathrm{cacheable}}$ | async 调度里的占位 token、在途 token、已确认 token、可写入 prefix cache 的 token | ch04、ch08 |
-| $N_{\mathrm{sampled}}$ | 一步里正常采样得到的 token 数（生成式模型为 1，pooling 与 diffusion 为 0；`num_sampled_tokens_per_step`，`vllm/v1/core/sched/scheduler.py:152`） | ch08 §8.3.2 |
+| $N_{\mathrm{sampled}}$ | 一步里正常采样得到的 token 数（生成式模型为 1，pooling 与 diffusion 为 0；`num_sampled_tokens_per_step`，`vllm/v1/core/sched/scheduler.py`） | ch08 §8.3.2 |
 | $N_{\mathrm{scheduled}}$、$N_{\mathrm{remaining}}$、$N_{\mathrm{chunk}}$ | 本步调度给请求的 token 数；还剩多少 token 没算；chunked prefill 本次切下的 token 数 | ch04 |
 | $N_{\mathrm{budget}}$、$N_{\mathrm{budget,in}}$、$N_{\mathrm{max}}$ | 本步剩余的 token 预算；输入侧预算；`max_tokens` | ch04 |
 | $N_{\mathrm{hit,local}}$、$N_{\mathrm{hit,ext}}$ | 本地、外部前缀命中的 token 数 | ch04 |
@@ -161,13 +161,13 @@ $n_{\mathrm{users}}$、$n_{\mathrm{GPU}}$，不写 $N_{\dots}$。
 |---|---|---|
 | ch01 | $x_0,x_1$、$t$、$K_0,K_1,K_2$、$V_0,V_1,V_2$ | RoPE 配对的两个分量（旋转角用全局的 $\theta$）；token 序号；单头例子里 K、V 的行 |
 | ch01 | $x$、$u$、$h$、$c$、$\omega$、$\varphi$、$R$、$\theta_1,\theta_2$ | 每个符号只在定义它的那一节有效：MLP 里一个 token 的列向量；SiLU 的标量输入；Query head 序号；softmax 数值稳定时减去的常数；RoPE 第 $j$ 对分量的“每个位置转多少”；点的原有角度；$2\times2$ 旋转矩阵 $R(\theta)$；证明相对位置性质时的任意两个角（RoPE 旋转角固定用全局的 $\theta$） |
-| ch01 | $i_{\mathrm{next}}$、$\mathrm{kept}$、$\mathrm{do\_top\_p}$、$\mathrm{has\_topp\_only\_rows}$、$p_a$、$p_b$、$z_a$、$z_b$ | greedy 选出的 token ID；top-k/top-p 之后保留的候选集合；源码布尔变量 `do_top_p`、`has_topp_only_rows` 的公式写法；任意两个候选 $a$、$b$ 的概率与 logit（即全局的 $p_i$、$z_i$ 取 $i=a,b$） |
+| ch01 | $i_{\mathrm{next}}$、$\mathrm{kept}$、$p_a$、$p_b$、$z_a$、$z_b$ | greedy 选出的 token ID；top-k/top-p 之后保留的候选集合；任意两个候选 $a$、$b$ 的概率与 logit（即全局的 $p_i$、$z_i$ 取 $i=a,b$） |
 | ch01、ch02 | `n`（代码样式） | `SamplingParams.n`，要采样的条数，是 API 参数，不是公式量 |
-| ch03 | $\mathrm{dump}$ | 看门狗这一轮检查要不要转储线程栈（布尔量）；`max_concurrent_batches` 是源码属性名，直接写成 $\mathtt{max\_concurrent\_batches}$，不另造符号 |
-| ch04 | $\delta$、$k$、$j$、$r$、$a_{\mathrm{async}}$、$C_{\mathrm{step}}$、$C_{\mathrm{threshold}}$、$C_{\mathrm{other}}$、$I_{\mathrm{pf}}$、$\mathrm{pos}_{\mathrm{mm}}$、$\mathrm{cap\_bound}$ | §4.16.1 的 lookahead 偏移；§4.19.3 一次返回的 token 数与触发 stop 的序号；请求下标；async 在途采样步标志（0 或 1）；token 上限；`prefill_schedule_interval`；多模态 item 起点位置（`start_pos`）；`prefill_capacity_bound` 布尔量（旧 $B$）。带撇号的 $N_{\mathrm{new}}'$、$N_{\mathrm{computed}}'$、$N_{\mathrm{placeholders}}'$ 是对应量更新后的值，不单独登记 |
+| ch03 | $\mathrm{dump}$ | 看门狗这一轮检查要不要转储线程栈（布尔量）；`max_concurrent_batches` 与 `async_scheduling_depth` 是源码属性名，直接写成 $\mathtt{max\_concurrent\_batches}$、$\mathtt{async\_scheduling\_depth}$，不另造符号 |
+| ch04 | $\delta$、$k$、$j$、$r$、$a_{\mathrm{async}}$、$C_{\mathrm{step}}$、$C_{\mathrm{threshold}}$、$C_{\mathrm{other}}$、$I_{\mathrm{pf}}$、$\mathrm{pos}_{\mathrm{mm}}$、$\mathrm{cap\_bound}$ | §4.16.1 的 lookahead 偏移；§4.19.3 一次返回的 token 数与触发 stop 的序号；请求下标；async 在途采样步必定产出的最少输出 token 数（无 placeholder 时为 0，否则为 `_min_in_flight_output_tokens`，默认异步深度 2 的普通自回归为 1）；token 上限；`prefill_schedule_interval`；多模态 item 起点位置（`start_pos`）；`prefill_capacity_bound` 布尔量（旧 $B$）。带撇号的 $N_{\mathrm{new}}'$、$N_{\mathrm{computed}}'$、$N_{\mathrm{placeholders}}'$ 是对应量更新后的值，不单独登记 |
 | ch05 | $E_i$、$i$、$j$ | 覆盖 block 与 lookahead 范围的 `extra_keys`；block 序号 |
 | ch06 | $i$、$b$、$o$、$m$、$Z$、$m'$、$Z'$、$m_{\mathrm{tile}}$、$\mathrm{pos}_0$、$E_{\mathrm{max}}$、$B_{\mathrm{mgr}}$、$B_{\mathrm{ker}}$、$\kappa$、$i_{\mathrm{mgr}}$ | §6.4 地址公式里的逻辑 block 序号与物理 block ID；$o$ 是 attention 的输出向量；$m,Z$ 是在线 softmax 的当前最大值与分母（旧 $\ell$，让给 ch09 的 local rank），带撇号是合入新片段之后的值，$m_{\mathrm{tile}}$ 是新片段的最大分数；$\mathrm{pos}_0$ 是滑窗里首个 query 的位置；$E_{\mathrm{max}}$ 是一次 staged 写入的最长元素数；manager、kernel 的 block 大小、两者之比 $\kappa=B_{\mathrm{mgr}}/B_{\mathrm{ker}}$ 与 manager block 序号 |
-| ch07 | $k$、$x$ | FLy 判定里熵的 top-$k$ 大小（不是采样的 top-k）；输入 |
+| ch07 | $k$、$x$、$\tilde{p}_i$ | FLy 判定里熵的 top-$k$ 大小（不是采样的 top-k）；输入；在 top-$k$ 内重新归一化后的概率 |
 | ch08 | $N_{\mathrm{graph}}$、$N_{\mathrm{pad}}$、$N_{\mathrm{uni}}$、$n_{\mathrm{ub}}$、$R$、$R_{\mathrm{graph}}$ | §8.14 全节（8.14.1–8.14.7）：descriptor 的 `num_tokens`（token，padding 之后）；padding 补的行数，$N_{\mathrm{pad}}=N_{\mathrm{graph}}-T$（token）；均匀 decode 批里每个请求的 query token 数（token/请求，批不是均匀 decode 时为 $\varnothing$）；批被切成的微批数（`num_ubatches`，个）；一批的请求数；descriptor 的 `num_reqs`（请求）。$R$ 与第 1 节的 $B$ 含义相同（一批里的请求数）；$B$ 只用在教学形状里，这里为与 $R_{\mathrm{graph}}$、$R_{\mathrm{key}}$ 成对而用 $R$；它不是 $n_{\mathrm{req}}$（benchmark 的成功请求数） |
 | ch08 | $\varnothing$、$\mathrm{compat}$ | §8.14.2：空值（源码的 `None`）；六项条件的合取（布尔量） |
 | ch08 | $m$、$R_{\mathrm{key}}$、$\mathrm{tbl}$、$j$、$t$、$N_{\mathrm{pick}}$、$\mathcal S_{\mathrm{mode}}$、$u_k$、$k$ | §8.14.3：批里最长的 query token 数 $m=\max_rN_{q,r}$；decode 表的查表请求数（源码变量 `n`）；decode 表这一组的列表及其下标；token 表的键（token 数）；键 $t$ 对应的“刚好够大”的 graph token 数；同一模式、同一 LoRA 情形下 token 键 descriptor 的 token 数集合；这个集合里从小到大第 $k$ 个 token 数 |
@@ -176,7 +176,7 @@ $n_{\mathrm{users}}$、$n_{\mathrm{GPU}}$，不写 $N_{\dots}$。
 | ch08 | $R_{\mathrm{lim}}$、$R_{\mathrm{uni,max}}$、$R_{\max}$、$R_j$、$R_{j^\ast}$、$T_j$ | §8.14.7（请求或 token）：一个 query 长度下 decode graph 的请求数上限；这个 query 长度的批最多有的请求数；`max_num_seqs`；decode 请求数列表里第 $j$ 个数；第一个不小于 $R_{\mathrm{lim}}$ 的元素；共享 token 列表里第 $j$ 个数 |
 | ch08 | $\mathcal L_{\mathrm{dec}}$、$\mathcal L_{\mathrm{pre}}$、$\mathcal L_{\mathrm{shared}}$、$\mathcal E$、$\mathcal Q$ | §8.14.7：decode 的请求数列表；prefill 的 token 数列表；共享的旧 token 列表；一个 query 长度要捕获的（请求数, query 长度）对的集合；target 的 decode query 长度集合 |
 | ch08 | $x$、$x_{\mathrm{next}}$、$\mathrm{step}$、$\mathrm{stride}$、$n_{\mathrm{desc}}$、$n_{\mathrm{lora}}$ | §8.14.7：网格里当前的数及其下一个数；网格函数里“想要的步长”与取成 2 的幂后的步长；要捕获的 descriptor 总数；LoRA 情形数（`len(lora_capture_cases)`） |
-| ch09 | $A,A_i,X_i,Y_i,b_i$、$Y^{\mathrm{part}}_i$、$u_r,f_r,\Sigma_u,\Sigma_f$、$G_2$、$\hat T$、$\mathrm{pad}_{r,t}$、$\alpha,\beta$、$N_{\mathrm{sch},i}$、$N_{\mathrm{drf},i}$、$N_{\mathrm{acc},i}$ | TP 线性层的权重与分片（$A$ 是权重，为避免与 world size $W$ 冲突）、偏置 $b_i$；行并行的 partial output；DP 同步的两个标志和它们的和；all-reduce 分组大小；PCP 填充后每 rank 的 token 数及其掩码；通信的固定延迟（s）与有效带宽（byte/s）（ch01 的 RoPE 角用 $\theta_1$、$\theta_2$）；「v0.33.0：batch-sharded sampling 可与自适应验证同开」一节里请求 $i$ 调度时预留的 logits 行数、带的 draft token 数、实际接纳的 draft 数（$N_{\mathrm{sch},i}$ 是按调度上限预留的 logits 行数，**不等于**第 1.3 节的 $N_{\mathrm{scheduled}}$，后者是 ch04 里请求本步被调度的 token 数） |
+| ch09 | $A,A_i,X_i,Y_i,b_i$、$Y^{\mathrm{part}}_i$、$u_r,f_r,\Sigma_u,\Sigma_f$、$G_2$、$\hat T$、$\mathrm{pad}_{r,t}$、$\alpha,\beta$、$N_{\mathrm{sch},i}$、$N_{\mathrm{drf},i}$、$N_{\mathrm{acc},i}$ | TP 线性层的权重与分片（$A$ 是权重，为避免与 world size $W$ 冲突）、偏置 $b_i$；行并行的 partial output；DP 同步的两个标志和它们的和；all-reduce 分组大小；PCP 填充后每 rank 的 token 数及其掩码；通信的固定延迟（s）与有效带宽（byte/s）（ch01 的 RoPE 角用 $\theta_1$、$\theta_2$）；§9.6.7「TP 分片采样与 PP 采样结果广播」里请求 $i$ 调度时预留的 logits 行数、带的 draft token 数、实际接纳的 draft 数（$N_{\mathrm{sch},i}$ 是按调度上限预留的 logits 行数，**不等于**第 1.3 节的 $N_{\mathrm{scheduled}}$，后者是 ch04 里请求本步被调度的 token 数） |
 | ch09 | $\mathrm{score}_i$、$\mathrm{score}^{\mathrm{base}}_i$ | §9.7.3 engine $i$ 的负载分数及其基础分（无单位，分数低的 engine 优先接新请求） |
 | ch09 | $n_{\mathrm{exp}}$、$n_{\mathrm{base}}$、$n_{\mathrm{rem}}$、$n_{\mathrm{exp},r}$、$\mathrm{start}_r$ | §9.8.2 expert 放置：expert 总数、每个 rank 至少拥有的个数、多出来的个数、rank $r_{\mathrm{ep}}$ 实际拥有的个数、`linear` 放置时它的起点 |
 | ch09 | $t$、$k$、$x_t$、$y_t$、$e_{t,k}$、$w_{t,k}$、$E_e$、$N_{\mathrm{tok}}$ | §9.8.3 MoE 一层：token 序号、该 token 的第 $k$ 个选中 expert、输入与输出、选中的 expert 编号与路由权重、第 $e$ 个 expert 的 MLP、这一层要处理的 token 数 |
@@ -437,9 +437,9 @@ $$
 
 - **必配图的 10 处**（复杂到没有图就很难讲清）：
   ch01 单头 attention 数据流（§「Q、K、V 是什么」）、ch01 GQA 的 Q head 与 KV head 对应（§「Multi-Head 与 GQA」）；
-  ch02 §2.15 五种队列的拓扑；ch03 §「v0.33.0：IPC 与共享内存不是同一个开关」；
+  ch02 §2.15 五种队列的拓扑；ch03 §3.5.3「IPC 套接字与共享内存开关的区别」；
   ch04 §4.19.3 speculative rejection 回滚的时间线；
-  ch05 §5.5.3 多个 cache group 共享 block ID pool、§5.15.5 checkpoint 位置的三个分支；
+  ch05 §5.5.3 多个 group 共享 block ID 池、§5.15.3 命中边界契约与 Mamba 独立 prefill checkpoint；
   ch09 §9.2.1 三种 rank 与 GPU 编号、§9.9.5 partial attention 与 LSE 合并；
   ch10 §10.11.1 请求内部时间拆分。
 - **其他位置**只在**确实复杂**时才配图：同时满足“涉及三个以上互相依赖的对象或状态，或一段文字在讲分支、顺序、坐标映射”
@@ -452,4 +452,4 @@ $$
 - 本文件（`glossary/notation.md`）是全书符号的唯一登记处：第 1 节是带固定含义的命名符号（可以只在一章里出现），
   第 3 节是只在一节里用的符号（裸字母，也有少数用 `\mathrm` 写的命名符号，如 $\mathrm{score}_i$、$\mathrm{cap\_bound}$）；改名后在第 4 节追加一行。第 1 节与第 3 节的符号互不相交、第 1 节的符号只登记一次，由 `tests/test_notation.py` 检查。
 - `glossary/terms.md`、`book/README.md`、`book/reading-guide.md`：术语表、总览和阅读指南，改符号约定时同步检查。
-- 章节保持 `draft`、`runtime_verified: false`；源码引用保持 pin `05caae03c20f69436ff7ec23ded339ea104f1a01`。
+- 章节保持 `draft`、`runtime_verified: false`；源码引用保持 pin `04493a58325153c58b373ef0546ddc87a6ef036a`。

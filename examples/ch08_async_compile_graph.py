@@ -42,6 +42,16 @@ class GraphMode(Enum):
             return frozenset((self.decode_mode(), self.mixed_mode()))
         return frozenset((self,))
 
+    def requires_piecewise(self) -> bool:
+        return self.mixed_mode() == GraphMode.PIECEWISE
+
+    def without_piecewise(self) -> "GraphMode":
+        if self == GraphMode.PIECEWISE:
+            return GraphMode.NONE
+        if self == GraphMode.FULL_AND_PIECEWISE:
+            return GraphMode.FULL_DECODE_ONLY
+        return self
+
 
 class AttentionGraphSupport(IntEnum):
     NEVER = 0
@@ -158,7 +168,6 @@ class BatchDescriptor:
     num_tokens: int
     num_reqs: int | None = None
     uniform: bool = False
-    has_lora: bool = False
     num_active_loras: int = 0
 
 
@@ -172,10 +181,10 @@ def pad_to_capture_size(num_tokens: int, capture_sizes: Iterable[int]) -> int | 
 
 
 class GraphDispatcher:
-    """Small teaching dispatcher with FULL > PIECEWISE > NONE priority.
+    """Minimal teaching dispatcher modeling FULL > PIECEWISE > NONE priority.
 
-    The idea comes from the removed MRV1 ``CudagraphDispatcher`` (#63373); it is
-    not a copy of MRV2 ``CudaGraphManager``.
+    Production vLLM uses ``CudaGraphManager`` with dual decode/token lookup
+    tables and multi-field compatibility checks.
     """
 
     def __init__(
@@ -254,25 +263,38 @@ def resolve_graph_mode(
     piecewise_available: bool,
     speculative_query_len: int = 1,
 ) -> GraphMode:
-    """Teach the important direction of current backend-driven downgrades."""
+    """Mirror the sequential resolution rules in CompilationConfig.resolve_cudagraph_mode_and_sizes."""
 
     if requested == GraphMode.NONE:
         return GraphMode.NONE
-    if support == AttentionGraphSupport.NEVER:
-        return GraphMode.PIECEWISE if piecewise_available else GraphMode.NONE
-    if (
-        speculative_query_len > 1
-        and support < AttentionGraphSupport.UNIFORM_BATCH
-        and requested.decode_mode() == GraphMode.FULL
-    ):
-        return GraphMode.PIECEWISE if piecewise_available else GraphMode.NONE
-    if requested.mixed_mode() == GraphMode.FULL and support < AttentionGraphSupport.ALWAYS:
-        return (
+
+    mode = requested
+
+    if mode.mixed_mode() == GraphMode.FULL and support != AttentionGraphSupport.ALWAYS:
+        if support == AttentionGraphSupport.NEVER:
+            raise ValueError(
+                f"GraphMode.{mode.name} is not supported when attention graph support is NEVER"
+            )
+        mode = (
             GraphMode.FULL_AND_PIECEWISE
             if piecewise_available
             else GraphMode.FULL_DECODE_ONLY
         )
-    return requested
+
+    if mode.decode_mode() == GraphMode.FULL and support == AttentionGraphSupport.NEVER:
+        mode = GraphMode.PIECEWISE if piecewise_available else GraphMode.NONE
+
+    if (
+        mode.decode_mode() == GraphMode.FULL
+        and speculative_query_len > 1
+        and support < AttentionGraphSupport.UNIFORM_BATCH
+    ):
+        mode = GraphMode.PIECEWISE if piecewise_available else GraphMode.NONE
+
+    if not piecewise_available and mode.requires_piecewise():
+        mode = mode.without_piecewise()
+
+    return mode
 
 
 class StaticBuffer:
