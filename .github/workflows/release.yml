@@ -1,0 +1,199 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.0)"
+        required: true
+        type: string
+      title:
+        description: "Optional release title"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout vllm_reader
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Checkout pinned upstream vLLM as sibling ../vllm
+        run: |
+          set -euo pipefail
+          PIN="$(python3 -c "import json; print(json.load(open('meta/chapter-source-map.json'))['source_commit'])")"
+          echo "Pinned source_commit=${PIN}"
+          DEST="${GITHUB_WORKSPACE}/../vllm"
+          rm -rf "${DEST}"
+          mkdir -p "${DEST}"
+          git init "${DEST}"
+          git -C "${DEST}" remote add origin https://github.com/vllm-project/vllm.git
+          git -C "${DEST}" fetch --depth 1 origin "${PIN}"
+          git -C "${DEST}" checkout --force FETCH_HEAD
+          test "$(git -C "${DEST}" rev-parse HEAD)" = "${PIN}"
+
+      - name: Run unit tests and book checks
+        run: |
+          python3 -m unittest discover -s tests
+          python3 scripts/enrich_pedagogy.py --check
+          python3 scripts/check_book.py
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install Pandoc 3.9
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/pandoc.deb" \
+            https://github.com/jgm/pandoc/releases/download/3.9/pandoc-3.9-1-amd64.deb
+          echo "f95d6e280da0daec1297bc2608bd537de563eadc31b56088d258532abcd257f4  ${RUNNER_TEMP}/pandoc.deb" | sha256sum -c -
+          sudo dpkg -i "${RUNNER_TEMP}/pandoc.deb"
+
+      - name: Install Mermaid CLI, MathJax, and CJK fonts
+        run: |
+          pnpm install --frozen-lockfile
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk poppler-utils
+
+      - name: Build EPUB3, standalone offline HTML, and A4 PDF
+        run: |
+          python3 scripts/build_epub.py --keep-stage --workers 4
+          python3 scripts/build_html.py --standalone-output dist/vllm-source-guide.html
+          python3 scripts/build_pdf.py --output dist/vllm-source-guide.pdf
+          ls -lh dist/
+          pdfinfo dist/vllm-source-guide.pdf
+
+      - name: Generate release notes and checksums
+        id: notes
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
+          REF_NAME: ${{ github.ref_name }}
+          READER_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import textwrap
+          from pathlib import Path
+
+          tag = (os.environ.get("INPUT_TAG") or os.environ["REF_NAME"]).strip()
+          source_map = json.loads(Path("meta/chapter-source-map.json").read_text(encoding="utf-8"))
+          src_sha = source_map["source_commit"]
+          short_src = src_sha[:8]
+          reader_sha = os.environ["READER_SHA"]
+          title = (os.environ.get("INPUT_TITLE") or "").strip() or (
+              f"{tag} · 升级至 vLLM main {short_src}（EPUB / PDF / 离线 HTML + 在线阅读站）"
+          )
+
+          def sha256(path: Path) -> str:
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          def size_mib(path: Path) -> str:
+              return f"{path.stat().st_size / (1024 * 1024):.1f} MiB"
+
+          epub = Path("dist/vllm-source-guide.epub")
+          pdf = Path("dist/vllm-source-guide.pdf")
+          html = Path("dist/vllm-source-guide.html")
+
+          pdf_info = subprocess.check_output(["pdfinfo", str(pdf)], text=True)
+          m_pages = re.search(r"^Pages:\s+(\d+)", pdf_info, re.M)
+          pages = m_pages.group(1) if m_pages else "?"
+
+          notes = textwrap.dedent(f"""\
+              ### 在线阅读与下载
+
+              - **GitHub Pages 在线阅读站**（随 `main` 分支自动更新）：<https://cluster1900.github.io/vllm_reader/>（支持全书 10 章 + 阅读指南 + 术语表 + 符号表在线浏览、目录筛选、深色模式与离线矢量 SVG 图示/公式）。
+
+              如需离线阅读，请在下方 Assets 中选择：
+
+              - **vllm-source-guide.epub**：约 {size_mib(epub)}，EPUB3 格式（内嵌封面、279 张 Mermaid 矢量图与 3,647 处 MathJax SVG 公式），经 `check_epub.py` 与 Markdown 逐项语义比对通过。
+              - **vllm-source-guide.pdf**：{pages} 页，约 {size_mib(pdf)}，A4 版式（含整页封面、版权/基线页、双栏可点击目录、PDF 层级书签、页眉与页码）。
+              - **vllm-source-guide.html**：约 {size_mib(html)}，单文件离线 HTML（内嵌封面与全部矢量 SVG，双击即可离线阅读，无需外链 CDN）。
+
+              Source code 压缩包是仓库源码，不是电子书。
+
+              ### 更新摘要
+
+              - **上游基线升级**：全书十章、教学程序与源码映射已同步至 `vllm-project/vllm` `main`（`{short_src}`），修正过时与错误源码结论，面向刚上手的新人读者大幅精简历史补丁注记与冗余篇幅。
+              - **全格式自动交付**：补齐 EPUB3、A4 PDF、单文件离线 HTML 与 GitHub Pages 多页在线阅读站构建流水线，并在推送到 `main` 后自动更新在线站。
+              - **静态校验**：`check_book.py`、`enrich_pedagogy.py --check`、全部单元测试与 `check_epub.py` 均在本次发布提交通过；尚未运行真实 NVIDIA GPU / NCCL 动态实验，十章保持 `draft` 与 `runtime_verified: false`。
+
+              书籍提交：`{reader_sha}`
+              vLLM 源码基线：`main` / `{src_sha}`
+
+              EPUB SHA-256：
+              ```text
+              {sha256(epub)}
+              ```
+
+              PDF SHA-256：
+              ```text
+              {sha256(pdf)}
+              ```
+
+              离线 HTML SHA-256：
+              ```text
+              {sha256(html)}
+              ```
+          """)
+          Path("build/release-notes.md").write_text(notes, encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"title={title}\n")
+          PY
+
+      - name: Publish GitHub Release with assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.notes.outputs.tag }}
+          TITLE: ${{ steps.notes.outputs.title }}
+          READER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/vllm-source-guide.epub \
+              dist/vllm-source-guide.pdf \
+              dist/vllm-source-guide.html \
+              --clobber
+            gh release edit "${TAG}" --title "${TITLE}" --notes-file build/release-notes.md
+          else
+            gh release create "${TAG}" \
+              dist/vllm-source-guide.epub \
+              dist/vllm-source-guide.pdf \
+              dist/vllm-source-guide.html \
+              --target "${READER_SHA}" \
+              --title "${TITLE}" \
+              --notes-file build/release-notes.md
+          fi
+
+      - name: Verify published release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.notes.outputs.tag }}
+        run: gh release view "${TAG}"

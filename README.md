@@ -63,7 +63,7 @@ python3 scripts/build_pdf.py --output dist/vllm-source-guide.pdf
 - **EPUB3（`dist/vllm-source-guide.epub`）**：嵌入 `epub/cover-imagegen.png` 封面；构建结束自动运行 `scripts/check_epub.py`，检查容器、封面、目录和链接，并与 Markdown 逐项比对正文、表格、代码、图示与公式。
 - **A4 PDF（`dist/vllm-source-guide.pdf`）**：由 Chrome/Puppeteer 基于同一套预渲染 SVG 排版输出，包含整页封面、版权/基线页、可点击目录、PDF 层级书签、页眉与页码。
 - **单文件离线 HTML（`dist/vllm-source-guide.html`）**：内嵌封面与全部矢量 SVG，可直接离线双击打开浏览，支持目录筛选与深色模式。
-- 预构建好的 EPUB / PDF / 离线 HTML 电子书可从 [GitHub Releases](https://github.com/cluster1900/vllm_reader/releases/latest) 直接下载。
+- 预构建好的 EPUB / PDF / 离线 HTML 电子书可从 [GitHub Releases](https://github.com/cluster1900/vllm_reader/releases/latest) 直接下载（由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 在推送 `v*` 标签或手动触发时自动构建并发布）。
 
 全书还使用 `scripts/enrich_pedagogy.py` 维护教学提示。每章都包含针对目标读者的阅读
 方法，每张 Mermaid 图后都有读图说明；`scripts/check_book.py` 会检查这些内容没有遗漏。
