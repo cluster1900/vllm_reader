@@ -56,3 +56,12 @@ Markdown/EPUB 全文一致性检查随本轮一起交付，章节保持 draft。
 [符号与记法约定](../glossary/notation.md)（符号表、局部字母、改名对照、讲解模板、配图规则）与
 [符号普查记录](notation-census-2026-11-10.md)；随后 B1–B8 按章改写，B9 收尾核对，追踪 issue 为 cluster1900/bot-hub#128。
 这一轮不改章节状态，各章仍是 draft、`runtime_verified: false`。
+
+## 2026-12-07 最新 vLLM（`04493a58`）升级与面向初学者精简
+
+将全书十章、源码映射、教学示例、实验模板、术语表与阅读页同步升级至 vLLM `main`
+`04493a58325153c58b373ef0546ddc87a6ef036a`（2026-12-07），逐章修正过时与错误实现描述（包括 KV Cache
+`KVCacheSpec`/`ManagerConfig` 拆分、PP `PPTransport` 重构、FLy 归一化熵公式、异步深度
+`async_scheduling_depth`、CUDA Graph 平台默认策略、GPU 迭代计时等），并系统清理历次升级堆积的
+版本对比补丁框、变更核验表和已删除组件考古内容，提升刚上手读者的可读性。真实 GPU 运行验证仍待执行，
+各章保持 `draft`、`runtime_verified: false`。

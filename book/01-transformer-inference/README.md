@@ -3,14 +3,14 @@ title: "第01章 从 Transformer 到大模型推理"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 05caae03c20f69436ff7ec23ded339ea104f1a01
+source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
 source_branch: main
 source_dirty: false
-verified_at: 2026-11-10
+verified_at: 2026-12-07
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-10-08
+pedagogy_reviewed_at: 2026-12-07
 scope: "decoder-only 文本生成的最小知识闭环；不讲训练与反向传播"
 prerequisites:
   - Python 基础
@@ -21,19 +21,9 @@ prerequisites:
 
 > 一段文本如何经过模型，变成一个又一个输出 token？
 
-## 本章定位
-
-本章不是完整的 Transformer 理论课，也不讨论训练、反向传播和优化器。目标是建立
-阅读 vLLM 所需的最小推理模型，让读者在进入 Engine 和 Scheduler 前真正理解：
-
-1. 模型接收和输出的究竟是什么。
-2. prefill 与 decode 为什么是两种不同的工作负载。
-3. KV Cache 为什么能加速生成，又为什么会占用大量显存。
-4. vLLM 优化的是模型计算之外的哪些系统问题。
-
 ## 阅读目标
 
-> **本节先看：** 下面的清单是读完本章后的能力检查，不要求你现在就会。先浏览一遍，阅读正文时再用它确认自己是否抓住主线。
+本章不讨论训练、反向传播和优化器，只建立阅读 vLLM 所需的最小 decoder-only 推理模型。读完后，你可以用下面五项检查自己是否抓住主线：
 
 - 解释 token、embedding、hidden state、logits 和 sampling 的关系。
 - 画出一个 decoder-only Transformer 的单次 forward 数据流。
@@ -43,26 +33,23 @@ prerequisites:
 
 ## 前置知识
 
-> **本节先看：** 只需具备下面这些基础就可以开始。遇到陌生数学或系统概念时，本章会先给直觉和小例子，再进入源码。
+具备下面三项基础即可开始；遇到陌生数学或系统概念时，本章会先给直觉和小例子，再进入源码：
 
 - 能阅读 Python 类、函数、列表和循环。
 - 知道向量是一组数字，矩阵可以对向量做线性变换。
-- 知道 GPU 擅长执行大规模并行数值计算即可，不要求 CUDA 编程经验。
+- 知道 GPU 擅长大规模并行数值计算即可，不要求 CUDA 编程经验。
 
 ## 版本与范围
 
-> **本节先看：** 这一部分先划定结论成立的源码版本和讨论边界。超出范围的实现不能直接套用本章结论，需要重新核对源码。
+先划定本章结论成立的源码版本与边界，超出范围的实现需要重新核对源码：
 
-- 源码仓库：`vllm-project/vllm`
-- 本章绑定源码 revision `05caae03c20f69436ff7ec23ded339ea104f1a01`（vLLM `main`，提交日期 2026-11-09，美国太平洋时间；2026-11-10 核对源码引用与行号）
-- 阅读主线：decoder-only 文本生成、vLLM V1 Engine、Llama 类模型。
-- 本章使用单层、单 attention head 的教学模型建立直觉；真实模型通常有多层、
-  多个 query heads，并可能使用 GQA、量化、TP 和不同 attention backend。
-- 本章中的复杂度只用于解释增长趋势，不代替具体 kernel benchmark。
+- 源码仓库：`vllm-project/vllm`，绑定 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交日期 2026-12-07；2026-12-07 核对源码引用）。
+- 阅读主线：decoder-only 文本生成、vLLM V1 Engine、Llama 类模型；教学模型采用单层单头建立直觉，真实模型的多层、GQA、量化、TP 与 backend 选择在对应小节及后续章节展开。
+- 复杂度公式只解释增长趋势，不代替具体 kernel benchmark。
 
 ## 核心术语
 
-> **本节先看：** 这张表给出术语在本章中的工作定义。第一次阅读理解含义即可，看到它们在调用链中的位置后再回来看会更清楚。
+下表给出术语在本章中的工作定义，第一次阅读理解含义即可，结合调用链回看会更清楚：
 
 | 术语 | 本章中的含义 |
 |---|---|
@@ -98,63 +85,35 @@ flowchart TD
     Next -. 追加到上下文 .-> IDs
 ```
 
-> **读图方法：** 阅读“全局位置”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 从上往下顺着实线箭头读一次完整生成：输入文本先变成 `token IDs`，经 Transformer 得到词表分数 `logits`，再由 `Sampler` 按 `SamplingParams` 选出 `下一个 token ID` 并转回文本；最后看右侧回到 `token IDs` 的虚线——每生成一个新 token，都会追加回上下文，触发下一轮 forward。
 
-这张图有两个重要边界：
+这张图划出两条核心边界：**模型边界**只负责输入 token IDs 和位置、输出 hidden states 或 logits；**系统边界**（多请求合批、每步调度多少 token、KV 显存如何分配）则由 vLLM 后续章节解决。
 
-- **模型边界：** 输入 token IDs 和位置，输出 hidden states 或 logits。
-- **系统边界：** 多个请求何时进入模型、每次放多少 token、KV 放在哪里，不由
-  Transformer 数学本身决定，而是 vLLM 后续章节的核心。
+## 如何阅读本章
 
-### 本章阅读路线
-
-本章按“对象 -> 单层计算 -> 时间维度 -> 系统实现”的顺序推进：
+你可以把这一章当作推理原理的入门课，按“对象 -> 单层计算 -> 时间维度 -> 系统实现”的顺序推进：
 
 ```mermaid
-flowchart TD
-    A[Token 和 logits] --> B[Decoder layer]
-    B --> C[QKV 与 causal attention]
-    C --> D[RoPE 和位置]
+flowchart LR
+    A[Token 与 logits] --> B[Decoder layer]
+    B --> C[QKV 与 attention]
+    C --> D[RoPE 与位置]
     D --> E[Sampling]
     E --> F[Prefill / Decode]
     F --> G[KV Cache]
     G --> H[vLLM 源码映射]
 ```
 
-> **读图方法：** 从上向下看本章的学习顺序：先理解 token 和模型计算，再引入时间维度与缓存。箭头表示知识铺垫，不是函数调用；第二遍按末尾的源码映射回查实现。
+> **读图方法：** 从左向右看本章的学习顺序：前半段建立单次 forward 的数据结构与计算，后半段引入时间维度与缓存，最后落到 vLLM 源码。箭头表示知识铺垫，不是函数调用。
 
-第一次阅读时，先抓住每节开头的图和结论；第二次再手算数值例子并运行代码；第三次
-进入第 1.9 节，逐跳对照 vLLM 源码。不要一开始就在 CUDA kernel 中寻找完整的
-Transformer 结构，kernel 通常只实现其中一个局部算子。
-
-## 如何阅读本章
-
-你可以把这一章当作推理原理的入门课。即使只用过聊天产品，不熟悉 prompt、token、
-temperature 或上下文长度，也可以从术语表与 1.1 节开始，不要求学过深度学习课程。第一次阅读只需
-回答三个问题：数据长什么样、一次 forward 做什么、为什么生成必须重复 forward。
-
-遇到向量和矩阵公式时，先看 shape，不要先做代数推导。例如 `[T, D] -> [T, vocab_size]`
-首先表示“每个待计算 token 的隐藏向量被变成一组词表分数”。公式中的求和、softmax
-和旋转随后只是解释这些 shape 内部怎样计算。书中的小数字例子用于建立直觉，不要求
-你手算真实模型的 4096 维向量。
-
-本章可以使用一条贯穿始终的类比：token ID 是字典编号，embedding 是查到的工作向量，
-attention 是按相关性翻阅历史笔记，KV Cache 是保存已经整理好的历史笔记，sampler
-则根据模型给出的候选分数做最后选择。类比只帮助入门，进入源码时仍以张量、位置和
-缓存所有权为准。
-
-**先明确四个核心前置概念。** Tensor（张量）可以先当作多维数组，shape 是各维的长度；
-`[3,4]` 就是 3 行、每行 4 个数。forward 是一次从输入算到输出的前向计算，不包含训练。
-prompt 是用户交给模型的已有文本；上下文是预测时允许参考的 token 序列。
-
-**第一遍走法：** 先读 1.1、1.3 的手算例子、1.5–1.8，再读 1.2 和 1.4 补齐模型结构，
-最后进入 1.9 的源码；TP/PP 和两代 Runner 先只认职责，留到第 07、09 章。
-**停下来算：** prompt 有 4 个 token，刚采样出第一个输出时，缓存有几个位置？
-答案是 4：新 token 的 KV 要等下一次 forward 才生成。
+- **看公式先看 shape：** Tensor（张量）可当作多维数组，shape 是各维长度（如 `[3,4]` 表示 3 行 4 列）；遇到 `[T, D] -> [T, vocab_size]` 先读成“每个待计算 token 的隐藏向量变成词表分数”，再用小数字例子建立直觉。
+- **贯穿全章的类比：** token ID 是字典编号，embedding 是查到的工作向量，attention 是按相关性翻阅历史笔记，KV Cache 是整理好的历史笔记，sampler 则按候选分数做最后选择。类比只帮助入门，进入源码时以张量、位置和缓存所有权为准。
+- **分遍阅读建议：** 第一遍抓图和结论，先读 1.1、1.3 的手算例子和 1.5–1.8，再读 1.2、1.4 补齐结构；第二遍手算数值例子并运行 1.8 的代码；第三遍进入 1.9 对照 vLLM 源码（TP/PP 和 GPU Model Runner 细节先只认职责，留到第 07、09 章）。
+- **带着问题读：** prompt 有 4 个 token，刚采样出第一个输出时，KV Cache 里有几个位置？答案是 4——新 token 的 K/V 要等下一次 forward 才生成。
 
 ## 1.1 语言模型到底输出什么
 
-> **本节先看：** 本节要回答：**语言模型到底输出什么**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+> **本节先看：** 写代码调大模型时，我们送进去的是字符串，收回来的也是字符串；但神经网络内部其实只认整数编号和浮点数向量。本节拆开“文本 -> token ID -> 向量 -> logits”的第一段链路。
 
 ### 文本不会直接进入神经网络
 
@@ -218,11 +177,11 @@ $z_i$ 是候选 $i$ 的 logit，$j$ 遍历全部候选；$e\approx2.718$ 是自�
 算例：取 $z=[4,2,1,0]$（后文 temperature 一节用同一组数）。$e^4\approx54.598$、$e^2\approx7.389$、$e^1\approx2.718$、$e^0=1$，
 总和约 65.705，所以 $p_0\approx54.598/65.705\approx0.8310$。两个候选分数相同时 $p=e^{z}/(2e^{z})=1/2$，各占一半。
 
-**核对：**随书 `softmax()`（`examples/ch01_minimal_inference.py:46-50`）按这个定义实现，只是先减去最大值（原因见 1.3 节“稳定 softmax”）；
+**核对：**随书 `softmax()`（`examples/ch01_minimal_inference.py`）按这个定义实现，只是先减去最大值（原因见 1.3 节“稳定 softmax”）；
 上面的 0.8310 与 temperature 一节 $\tau=1$ 的那一列一致，由 `examples/ch01_numerical_walkthrough.py` 与
 `tests/test_ch01_numerical_walkthrough.py` 固定。
 
-实际高性能 sampler 不一定显式构造完整 softmax；数学上的概率定义与实现是否物化整张概率表是两回事（MRV2 的做法见 1.5 节）。
+实际高性能 sampler 不一定显式构造完整 softmax；数学上的概率定义与实现是否物化整张概率表是两回事（vLLM GPU Sampler 的做法见 1.5 节）。
 
 ## 1.2 Decoder-only Transformer 的最小结构
 
@@ -232,7 +191,7 @@ Decoder-only 模型由多层相同结构堆叠而成。以当前 revision 的 Ll
 
 ### 单层数据流
 
-> **本节先看：** 这一小节先用图建立“单层数据流”的整体路径。先找输入、关键状态和输出，再阅读图后的源码解释，不必一开始记住全部节点。
+> **本节先看：** 先用一张图看清单个 decoder layer 内部的数据走向。把它拆成上下两半会很好记：上半段做 Attention，下半段做 MLP，左侧两条绕过去的线是残差连接（residual add）。
 
 ```mermaid
 flowchart TD
@@ -253,7 +212,7 @@ flowchart TD
     Add2 --> Y[下一层 hidden state]
 ```
 
-> **读图方法：** 这是“单层数据流”的流程图。先从上向下只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 从顶部的 `输入 hidden state x` 向下读：先经过上半段（`RMSNorm -> QKV -> RoPE -> Causal self-attention -> output projection`），再与左侧绕下来的原始 `x` 在 `Add1` 相加；接着经过下半段（`RMSNorm -> gate/up -> SiLU and multiply -> down projection`），再与 `Add1` 的结果在 `Add2` 相加，得到送往下一层的 hidden state。
 
 图中每个模块解决的问题不同：
 
@@ -295,17 +254,14 @@ gate 路 $1\times1+1\times2=3$，$\operatorname{SiLU}(3)=3/(1+e^{-3})\approx2.85
 逐位置相乘得 $2.858\times(-1)=-2.858$；再乘 $W_{\mathrm{down}}$ 得输出 $[2\times(-2.858),\,3\times(-2.858)]\approx[-5.715,\,-8.573]$，
 shape 从 `[1]` 回到 `[2]`。
 
-**核对：**`LlamaMLP`（`vllm/model_executor/models/llama.py:82-122`）里 `gate_up_proj` 是输出宽度 `[intermediate_size]*2` 的合并列并行线性层
-（`:95-102`），一次算出 gate 与 up 两段；`SiluAndMul`（`vllm/model_executor/layers/activation.py:116`，计算式在 `:144`）
-对结果的前半 `x[..., :d]` 做 SiLU、乘后半 `x[..., d:]`；最后是 `down_proj`（`:103-111`）。构造函数只接受 `hidden_act == "silu"`（`:112-115`）。
-随书 `ToyDecoder._finish_layer` 的 `silu(left) * right`（`examples/ch01_minimal_inference.py:173`）是同一个计算。
+**核对：**`LlamaMLP`（`vllm/model_executor/models/llama.py`）用合并列并行线性层 `gate_up_proj`（输出宽度 `[intermediate_size] * 2`）一次算出 gate 与 up 两段，在 `forward` 中经 `maybe_fused_act_quant` 调用 `SiluAndMul`（`vllm/model_executor/layers/activation.py::SiluAndMul.forward_native` 对前半 `x[..., :d]` 做 `F.silu` 再乘后半 `x[..., d:]`），最后经行并行线性层 `down_proj` 投影回 `hidden_size`；构造函数只接受 `hidden_act == "silu"`。随书 `ToyDecoder._finish_layer`（`examples/ch01_minimal_inference.py`）中的 `silu(left) * right` 是同一个计算。
 
 本式用列向量；下一节为了展示多 token batch，改用每行一个 token 的矩阵表示（权重相应转置）。源码中 `gate_proj` 与 `up_proj` 被合并为
 `MergedColumnParallelLinear`，这是执行优化和 Tensor Parallel 布局，不改变上述数学角色。
 
 ## 1.3 Self-Attention 与张量形状
 
-> **本节先看：** 本节要回答：**Self-Attention 与张量形状**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+> **本节先看：** Attention 是 Transformer 里唯一在 token 之间交换信息的模块。先弄懂 vLLM 为什么把输入展平成 `[T, D]`，再用手算例子看清 Q、K、V 怎样算出输出，最后看 GQA 如何省显存。
 
 ### 先区分教学形状与 vLLM 形状
 
@@ -339,7 +295,7 @@ flowchart LR
     Blocks[block tables and slots] --> Flat
 ```
 
-> **读图方法：** 阅读“先区分教学形状与 vLLM 形状”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从左向右建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 上下对比两种张量组织方式：最上面是教程常见的 `[B, S, D]`，短请求往往需要补 0 padding；下面一路是 vLLM 的做法——把不同长度请求（4、2、1 个 token）首尾打包成扁平的 `[T, D]`，再由下方两路元数据（序列边界/长度、block table/slot）把每个请求的逻辑范围和 KV 位置补回来。
 
 ### Q、K、V 是什么
 
@@ -374,9 +330,7 @@ $W_Q$、$W_K$、$W_V$ 是训练得到的权重。先看单个 head：用“每�
 若 $W_Q=\begin{bmatrix}1&0\\0&0.5\end{bmatrix}$，当前（第 3 个）token 的 $q=[1,1]W_Q=[1\times1+1\times0,\ 1\times0+1\times0.5]=[1,0.5]$，正是下一小节的 $Q$。
 $V$ 由另一个 $W_V$ 得到，下一小节直接给出结果。
 
-**核对：**`LlamaAttention.forward`（`vllm/model_executor/models/llama.py:224-233`）依次执行 `qkv, _ = self.qkv_proj(hidden_states)`（`:229`）、
-`q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)`（`:230`）、`q, k = self.rotary_emb(positions, q, k)`（`:231`）和 `self.attn(q, k, v)`（`:232`）；
-所以 Llama 里 $Q$、$K$ 在投影之后还要过一次 RoPE（1.4 节），$V$ 不过。随书 `ToyDecoder._qkv`（`examples/ch01_minimal_inference.py:150-156`）用 `matvec(self.wq, normalized)` 等三次投影，同样先 RMSNorm、再投影、再对 $Q$、$K$ 做旋转。
+**核对：**vLLM 的 `LlamaAttention.forward`（`vllm/model_executor/models/llama.py`）通过合并投影一次算出 Q/K/V，再对 Q、K 应用 RoPE（1.4 节）后交给通用 `Attention`（完整调用链见 1.9 节）。随书 `ToyDecoder._qkv`（`examples/ch01_minimal_inference.py`）同样先 RMSNorm、再投影、再对 $Q$、$K$ 做旋转。
 
 单个 head 的 attention 为：
 
@@ -404,18 +358,18 @@ softmax 对分数表的每一行（沿 key 方向）归一化。分数和权重�
 
 下一小节用 3 个 Key 把这五步逐个数字算一遍。
 
-**核对：**`LlamaAttention.__init__` 里 `self.scaling = self.head_dim**-0.5`（`vllm/model_executor/models/llama.py:162`），并在构造通用 `Attention` 时作为缩放因子传入（`:212-215`）；
-随书 `ToyDecoder._finish_layer` 先算 `dot(query, key) / math.sqrt(...)`（`examples/ch01_minimal_inference.py:161-163`）、再 `softmax`（`:164`）、再按权重累加 Value（`:165-167`）。
-真实 backend 的 kernel 通常不物化 $\mathrm{Mask}$ 这张表，而是用 causal 参数和 metadata 达到同样的屏蔽效果（第 06 章）。
+**核对：**`LlamaAttention.__init__`（`vllm/model_executor/models/llama.py`）计算 `self.scaling = self.head_dim**-0.5`，并在构造通用 `Attention` 时作为缩放因子传入；随书 `ToyDecoder._finish_layer`（`examples/ch01_minimal_inference.py`）先算 `dot(query, key) / math.sqrt(...)`、再 `softmax`、再按权重累加 Value。真实 backend 的 kernel 通常不物化 $\mathrm{Mask}$ 这张表，而是用 causal 参数和 metadata 达到同样的屏蔽效果（第 06 章）。
 
 ```mermaid
 flowchart LR
-    X["X: hidden state [T, D]"] --> PQ["multiply by W_Q"]
+    X["X: hidden state [N_q, D]"] --> PQ["multiply by W_Q"]
     X --> PK["multiply by W_K"]
     X --> PV["multiply by W_V"]
     PQ --> Q["Q: [N_q, d_h]"]
-    PK --> K["K: [N_k, d_h]"]
-    PV --> V["V: [N_k, d_v]"]
+    PK --> K["K: [N_k, d_h] (新算 + 缓存)"]
+    PV --> V["V: [N_k, d_v] (新算 + 缓存)"]
+    Cached["历史 K/V Cache (decode 拼接)"] -.-> K
+    Cached -.-> V
     Q --> S["scores = Q times K transposed / sqrt(d_h): [N_q, N_k]"]
     K --> S
     S --> ADD["scores + Mask"]
@@ -425,7 +379,7 @@ flowchart LR
     V --> O
 ```
 
-> **读图方法：** 这是单个 head 的 attention 数据流，只表达“Q、K、V 从哪来、怎样变成输出”。先看左边三条并行的投影线：它们读同一个 $X$，所以对本步的 token，Q、K、V 各有一行（prefill 时 $N_q=N_k=T$；decode 时 K、V 还要接上缓存里的历史行，所以 $N_k>N_q$）；
+> **读图方法：** 这是单个 head 的 attention 数据流，只表达“Q、K、V 从哪来、怎样变成输出”。先看左边三条并行的投影线：本步输入的 $N_q$ 个 token 经 `W_Q`、`W_K`、`W_V` 算出本步的 Q、K、V（prefill 无缓存时 $N_k=N_q$；decode 时经虚线接上历史 K/V Cache，因此 $N_k>N_q$）；
 > 再从 `scores` 往右走，依次是缩放、加 Mask、逐行 softmax、乘 V，每个方框的 shape 对应上面五步里的 shape。
 > 箭头是数据依赖，不是函数调用；图中省略了 Llama 在投影之后对 Q、K 做的 RoPE（见 1.4 节）和多个 head 的并行。
 
@@ -443,8 +397,6 @@ flowchart LR
 
 例如 $d_h=128$ 时，未缩放分数的标准差是 $\sqrt{128}\approx11.3$；缩放之后回到 1。这不是实际模型分数范围的承诺。
 
-**核对：**vLLM 的 Llama 路径就是这个缩放：`self.scaling = self.head_dim**-0.5`（`vllm/model_executor/models/llama.py:162`）。
-
 缩放可缓解 softmax 过度集中，但不保证注意力始终平缓，也不保证训练梯度一定通畅。
 真实模型的 Q/K 来自学习到的投影，并不必然符合上述独立、单位方差假设。
 原论文以训练中的小梯度说明动机；本书推理路径沿用模型定义的缩放，不执行反向传播。
@@ -460,10 +412,7 @@ flowchart LR
 算例：$[1000,999]$ 取 $c=1000$ 得 $[0,-1]$，$e^0=1$、$e^{-1}\approx0.368$，权重为 $[1/1.368,\ 0.368/1.368]\approx[0.731,\ 0.269]$；
 直接算 $e^{1000}$ 会超出 float32（上限约 $e^{88.7}$）和 float64（上限约 $e^{709.8}$）的表示范围，得到 Inf。
 
-**核对：**随书 `softmax()`（`examples/ch01_minimal_inference.py:46-50`）先 `max(values)` 再减。
-
-[源码] `vllm/model_executor/models/llama.py` - `LlamaAttention.__init__` 中的 `scaling`
-
+**核对：**随书 `softmax()`（`examples/ch01_minimal_inference.py`）先求 `max(values)` 再相减。
 
 ### 一个可以手算的 Attention
 
@@ -535,8 +484,7 @@ $$
 第 1 个分量：$0.3199\times0.0+0.2246\times2.0+0.4555\times1.0=0+0.4492+0.4555=0.9047$。
 没有单位；每个分量都落在对应 $V$ 列的最小值与最大值之间（第 0 列在 0 到 2 之间，第 1 列在 0 到 2 之间），因为权重非负且相加为 1。
 
-**核对：**`attention_walkthrough()` 的 `output`，测试断言 $[1.2309211\ldots,\ 0.9047402\ldots]$（`tests/test_ch01_numerical_walkthrough.py:26-27`）；
-这些数字也可以直接运行 `examples/ch01_numerical_walkthrough.py` 复现。这里最容易混淆的
+**核对：**`attention_walkthrough()` 的 `output` 与 `tests/test_ch01_numerical_walkthrough.py::test_attention_walkthrough` 的断言一致（约 `[1.2309, 0.9047]`），可直接运行 `examples/ch01_numerical_walkthrough.py` 复现。这里最容易混淆的
 一点是：**Query/Key 决定权重，Value 决定被混合的内容。** Key 本身不会直接按权重
 相加成为 attention 输出。
 
@@ -550,7 +498,7 @@ flowchart LR
     Mix --> Out[attention output]
 ```
 
-> **读图方法：** 这张图用于压缩“一个可以手算的 Attention”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 从左往右看两条输入怎样分工：上方 `Query` 与 `Keys` 汇入 `Dot` 再过 `softmax`，产出 3 个加起来等于 1 的权重；下方 `Values` 不参与打分，只和这些权重在 `weighted sum` 汇合，混合出最终的 `attention output`。
 
 ### Multi-Head 与 GQA
 
@@ -584,14 +532,7 @@ $h$ 是 Query head 的序号（$0\le h<H_q$，本节局部字母）。
 教学数字算例：$H_q=8$、$H_{\mathrm{kv}}=2$，每组 $8/2=4$ 个；Query head 5 落在第 $\lfloor5\times2/8\rfloor=\lfloor1.25\rfloor=1$ 组，读 KV head 1；
 Query head 0 到 3 读 KV head 0。要缓存的 K/V 只有普通 Multi-Head 的 $H_{\mathrm{kv}}/H_q=2/8=1/4$（后面的容量公式把这一点换算成字节）。
 
-**核对：**通用 `Attention` 在构造时断言 `num_heads % num_kv_heads == 0`（`vllm/model_executor/layers/attention/attention.py:350`）；
-Triton backend 取 `num_queries_per_kv = num_heads // num_kv_heads`（`vllm/v1/attention/backends/triton_attn.py:542`），
-kernel 里第 `kv_head_idx` 号 KV head 对应的 Query head 序号是 `kv_head_idx * num_queries_per_kv + (0 … num_queries_per_kv-1)`
-（`vllm/v1/attention/ops/triton_unified_attention.py:457`），即上面的“连续分组”。
-表中的形状来自 `Attention.forward` 的 `view(-1, num_heads, head_size)`、`view(-1, num_kv_heads, head_size)`、`view(-1, num_kv_heads, head_size_v)`
-（`attention.py:564-569`）以及输出宽度 `num_heads * head_size_v`（`attention.py:558`）。
-`LlamaAttention` 在 TP 下把两者各除以 TP 路数：`self.num_heads = total_num_heads // tp_size`（`llama.py:146`）、
-`self.num_kv_heads = max(1, total_num_kv_heads // tp_size)`（`llama.py:156`）。
+**核对：**通用 `Attention.__init__`（`vllm/model_executor/layers/attention/attention.py`）在构造时断言 `num_heads % num_kv_heads == 0`；Triton backend 的 `TritonAttentionImpl.__init__`（`vllm/v1/attention/backends/triton_attn.py`）计算 `num_queries_per_kv = self.num_heads // self.num_kv_heads`，在 `kernel_unified_attention`（`vllm/v1/attention/ops/triton_unified_attention.py`）中第 `kv_head_idx` 号 KV head 对应的 Query head 序号正是 `kv_head_idx * num_queries_per_kv + (0 … num_queries_per_kv-1)`，即上面的“连续分组”。表中的形状来自 `Attention.forward` 的 `view(-1, self.num_heads, self.head_size)`、`view(-1, self.num_kv_heads, self.head_size)`、`view(-1, self.num_kv_heads, self.head_size_v)` 以及输出宽度 `self.num_heads * self.head_size_v`。`LlamaAttention.__init__`（`vllm/model_executor/models/llama.py`）在 TP 下按路数切分：`self.num_heads = self.total_num_heads // tp_size`、`self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)`。
 
 ```mermaid
 flowchart LR
@@ -623,23 +564,11 @@ flowchart LR
 > 箭头表示“这个 Query head 用那个 KV head 的 K、V 做 attention”，同一个 KV head 前面有 $H_q/H_{\mathrm{kv}}=4$ 条箭头。
 > 把右边改成 8 个方框、一一对应就是普通 Multi-Head；改成 1 个方框就是 MQA。缓存里只存右边的方框，所以 KV Cache 随 $H_{\mathrm{kv}}$ 而不是 $H_q$ 增长。
 
-当前 `LlamaAttention.forward` 的顺序非常清晰：
-
-```text
-hidden_states
-  -> qkv_proj
-  -> split(q_size, kv_size, kv_size)
-  -> rotary_emb(positions, q, k)
-  -> Attention(q, k, v)
-  -> o_proj
-```
-
-而 `Attention.forward` 会把扁平 Q/K/V reshape 成 head 维度，再交给实际 attention
-backend。PagedAttention 和 backend 选择将在第 06 章展开。
+在源码中，`LlamaAttention.forward` 完成合并 QKV 投影与 RoPE 后交给通用 `Attention.forward`，由后者把扁平 Q/K/V reshape 成多 head 维度再分发给具体 attention backend（完整调用链见 1.9 节，PagedAttention 与 backend 选择见第 06 章）。
 
 ## 1.4 Causal Mask 与 RoPE
 
-> **本节先看：** 本节要回答：**Causal Mask 与 RoPE**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+> **本节先看：** 仅仅把 token 做点积还缺两件事：一是“不能偷看未来的 token”（Causal Mask），二是“模型要分清先后顺序”（RoPE 位置编码）。
 
 ### 为什么不能读取未来
 
@@ -669,7 +598,7 @@ attention score 数量呈二次增长的来源。
 **怎么算出来：**把求和正着写一遍、倒着写一遍，上下对齐相加：每一列的和都是 $S+1$，共 $S$ 列，所以两倍的总数是 $S(S+1)$，总数是 $\frac{S(S+1)}{2}$。
 算例：$S=4$ 时 $1+2+3+4=10$，公式给出 $4\times5/2=10$；数上面表里的“可见”格子也是 $1+2+3+4=10$，而整张表有 $4\times4=16$ 格。
 
-**核对：**上面的可见性表和 `figures/causal-mask.svg` 的下三角；随书 `attention_score_counts()`（`examples/ch01_minimal_inference.py:217-227`）逐步求的就是这个和（1.7 节“计算量直觉”）。
+**核对：**上面的可见性表和 `figures/causal-mask.svg` 的下三角；随书 `attention_score_counts()`（`examples/ch01_minimal_inference.py`）逐步求的就是这个和（1.7 节“计算量直觉”）。
 
 ### 只有 token 含义还不够
 
@@ -724,14 +653,8 @@ $x'_0=1\times0-0\times1=0$，$x'_1=1\times1+0\times0=1$，得到 $(0,1)$；长�
 算例三（相对位置，教学数字：取每个位置转 $90^\circ$）：$q=k=(1,0)$。Query 在位置 2、Key 在位置 0：Query 转 $180^\circ$ 得 $(-1,0)$，Key 不转，点积 $-1$；
 Query 在位置 5、Key 在位置 3：Query 转 $450^\circ$（等于 $90^\circ$）得 $(0,1)$，Key 转 $270^\circ$ 得 $(0,-1)$，点积 $-1$。两种情形位置差都是 2，点积相同，与绝对位置无关。
 
-**核对：**vLLM 的 Llama 在 split 之后立即执行 `q, k = self.rotary_emb(positions, q, k)`（`vllm/model_executor/models/llama.py:231`），然后才调用 `self.attn(q, k, v)`（`:232`），
-`_init_rotary_emb` 里 `is_neox_style = True`（`:241`）。`get_rope` 取 `rope_theta`（缺省 10000），`rotary_dim` 来自配置里的 `rope_dim`，没有时取 `head_size * partial_rotary_factor`
-（`vllm/model_executor/layers/rotary_embedding/__init__.py:64-72`；`partial_rotary_factor` 缺省 1，所以通常 `rotary_dim` 等于 $d_h$）；
-频率与角度在 `RotaryEmbedding._compute_inv_freq`（`vllm/model_executor/layers/rotary_embedding/base.py:80-92`，即 $\omega$）和 `_compute_cos_sin_cache`（`:94-102`，`t` 与 `inv_freq` 的外积再取 cos、sin，即 $\theta=\mathrm{pos}\cdot\omega$）里算好并缓存；
-旋转在 `ApplyRotaryEmb.forward_static`（`vllm/model_executor/layers/rotary_embedding/common.py:134-173`）：neox 风格把 head 向量切成前后两半 `x1, x2`，
-`o1 = x1 * cos - x2 * sin`、`o2 = x2 * cos + x1 * sin`（`:163-164`），就是上面的矩阵。
-所以 Llama 在 vLLM 里配对的是第 $j$ 维和第 $j+d_h/2$ 维，而不是相邻两维；随书 `rotate_pairs()`（`examples/ch01_minimal_inference.py:53-67`）为了好读用相邻配对，
-两者只是维度排列不同，旋转的数学一样。`tests/kernels/core/test_rotary_embedding.py` 是上游对旋转实现的测试。
+**核对：**`LlamaAttention._init_rotary_emb`（`vllm/model_executor/models/llama.py`）固定传 `is_neox_style=True`，前向在切分出 Q、K 后立即调用 `self.rotary_emb`（完整顺序见 1.9 节）。`get_rope`（`vllm/model_executor/layers/rotary_embedding/__init__.py`）读取 `rope_theta`（缺省 `10000`），`rotary_dim` 优先取 `rope_dim`，否则按 `int(head_size * partial_rotary_factor)` 计算（`partial_rotary_factor` 缺省 `1.0`）。频率与缓存表由 `RotaryEmbeddingBase._compute_inv_freq`（由 `RotaryEmbedding` 继承）与 `_compute_cos_sin_cache`（`vllm/model_executor/layers/rotary_embedding/base.py`）预先算好；旋转计算在 `ApplyRotaryEmb.forward_static`（`vllm/model_executor/layers/rotary_embedding/common.py`）中将 neox 风格向量切成前后两半 `x1, x2`，算出 `o1 = x1 * cos - x2 * sin`、`o2 = x2 * cos + x1 * sin`。
+也就是说 Llama 在 vLLM 里配对的是第 $j$ 维和第 $j+d_h/2$ 维；随书 `rotate_pairs()`（`examples/ch01_minimal_inference.py`）为了直观采用相邻两维配对，两者只是维度排列不同，旋转数学完全一致。上游测试见 `tests/kernels/core/test_rotary_embedding.py`。
 
 ```mermaid
 flowchart LR
@@ -747,13 +670,9 @@ flowchart LR
 > 再看左下的 position 一路：每一对按自己的频率算出一个角度；两路在 `rotate` 汇合，每一对各自旋转，最后把前后两半拼回原来的 shape。
 > 图里没有任何新增参数，也不改变向量长度；位置只通过角度进入。
 
-不同维度对使用不同频率，旋转角随 position 变化。旋转后的 Q/K 点积包含相对位置
-关系（上面第 3 步）。当前 Llama 路径中，`qkv_proj` 和 split 之后立即执行
-`self.rotary_emb(positions, q, k)`，然后才进入 attention。
-
 ## 1.5 从 Logits 到下一个 Token
 
-> **本节先看：** 本节要回答：**从 Logits 到下一个 Token**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+> **本节先看：** 模型本身只输出每个候选 token 的实数分数（logits），最终真正选出哪一个 token 由 Sampler 决定。先掌握 greedy、temperature、top-k、top-p 和各类约束的直觉与小算例，再看 vLLM GPU Sampler 的执行顺序。
 
 ### Greedy 与随机采样
 
@@ -773,13 +692,10 @@ $i_{\mathrm{next}}$ 是选中的 token ID，无单位。
 算例：$z=[4,2,1,0]$ 时最大分数是 4，下标 0，所以 $i_{\mathrm{next}}=0$（后文 temperature 一节里的候选 A）。
 如果两个分数并列最大，公式本身没有规定选谁，要看实现的并列处理规则。
 
-**核对：**随书 `sample_logits()` 在 `temperature == 0` 时直接 `max(range(len(logits)), key=logits.__getitem__)`（`examples/ch01_minimal_inference.py:94-95`），
-并列时取下标最小的；`tests/test_ch01_minimal_inference.py::test_temperature_zero_is_greedy` 检查这个分支。
-vLLM 的 `gumbel_noised_argmax` 在 `temp == 0` 时不加噪声，退化为普通 argmax（`vllm/v1/worker/gpu/sample/gumbel.py:172-212`）（GPU Triton 路径；CPU runner 由 `vllm/v1/worker/cpu/gumbel.py` 的 `gumbel_sample`（`:9-40`）调用 `ops.gumbel_sample_cpu`，温度为 0 时同样不加噪声、退化为普通 argmax（`csrc/cpu/sampling/common.h:239-243` 里 `temp == 0.0f` 走 `greedy_argmax`））；
-`SamplingParams.__post_init__` 在 temperature 小于 `_SAMPLING_EPS`（1e-5）时按 greedy 处理（`vllm/sampling_params.py:619-623`）。
-本章 1.9 节「第七步：`SamplingParams` 在进入 Sampler 前做什么」的读图方法说明了这一点：因为 $0<\tau<10^{-2}$ 会先被抬到 $10^{-2}$，而 greedy 的门槛是 $10^{-5}$，实际走到 greedy 分支的只有 temperature 恰好为 0 的请求。
+**核对：**随书 `sample_logits()`（`examples/ch01_minimal_inference.py`）在 `temperature == 0` 时直接 `max(range(len(logits)), key=logits.__getitem__)`，并列时取下标最小的；`tests/test_ch01_minimal_inference.py::test_temperature_zero_is_greedy` 检查这一分支。
+vLLM GPU 路径的 `gumbel_noised_argmax`（`vllm/v1/worker/gpu/sample/gumbel.py`）在 `temp == 0.0` 时不加噪声，直接退化为普通 argmax（CPU 路径语义一致）；`SamplingParams.__post_init__`（`vllm/sampling_params.py`）会在 `temperature < _SAMPLING_EPS`（`1e-5`）时按 greedy 处理（因 $0<\tau<10^{-2}$ 已先被抬到 $10^{-2}$，实际走到 greedy 的只有 `temperature == 0`，详见 1.9 节第七步）。
 
-给定完全相同的 logits 和并列值处理规则，它总会选择同一项；但不同硬件或 batch
+给定完全相同的 logits 和并列值处理规则，greedy 总会选择同一项；但不同硬件或 batch
 引起的浮点误差仍可能改变非常接近的分数，所以 `temperature=0` 不是跨环境逐字复现
 的保证。随机采样则按处理后的概率分布选择。
 
@@ -807,11 +723,7 @@ $p_i(\tau)$ 是温度为 $\tau$ 时候选 $i$ 的概率；输入和输出都是�
 $\tau=1$ 时 $z/\tau=[4,2,1,0]$，指数约 $54.60$、$7.389$、$2.718$、$1$，总和约 $65.71$，A 为 $83.10\%$；
 $\tau=2$ 时 $z/\tau=[2,1,0.5,0]$，指数约 $7.389$、$2.718$、$1.649$、$1$，总和约 $12.76$，A 为 $57.93\%$。下面的表就是这样一列列算出来的。
 
-**核对：**vLLM 的 `_temperature_kernel` 逐元素执行 `logits = logits / temperature`（`vllm/v1/worker/gpu/sample/gumbel.py:44`），
-temperature 为 0 或 1 时提前返回、不改 logits（`:34-36`）（GPU Triton 路径；CPU runner 由 `vllm/v1/worker/cpu/sampler.py` 的 `apply_temperature`（`:350-362`）实现：全部请求温度为 0 或 1 时同样提前返回（`:357-359`），否则对温度为 0 的行用 1 做除数从而跳过除以 0（`:361-362`）；采样入口在 `vllm/v1/worker/cpu/gumbel.py` 的 `gumbel_sample`）；
-`SamplingParams` 把落在 $(0,0.01)$ 的 temperature 提高到 0.01（`vllm/sampling_params.py:564-572`），
-并要求 temperature 有限、非负且不大于 2（`:660-676`）。随书表格由 `temperature_rows()`（`examples/ch01_numerical_walkthrough.py`）生成，
-`tests/test_ch01_numerical_walkthrough.py::test_temperature_distributions_sum_to_one` 检查每组概率之和为 1。
+**核对：**vLLM GPU 路径的 `_temperature_kernel`（`vllm/v1/worker/gpu/sample/gumbel.py`）逐元素执行 `logits = logits / temperature`，遇到 `temperature` 为 `0.0` 或 `1.0` 时直接跳过不改 logits（避免除以 0）；`SamplingParams`（`vllm/sampling_params.py`）把落在 $(0,0.01)$ 的 `temperature` 抬高到 `0.01`，并在 `_verify_args` 中要求其有限、非负且不超过 `2.0`。随书表格由 `temperature_rows()`（`examples/ch01_numerical_walkthrough.py`）生成，`tests/test_ch01_numerical_walkthrough.py::test_temperature_distributions_sum_to_one` 检查每组概率之和为 1。
 
 - `0 < τ < 1`：差距被放大，分布更尖锐。
 - `τ > 1`：差距被压平，选择更多样。
@@ -833,10 +745,10 @@ Temperature 不会改变 logit 的大小顺序（除以正数不改变大小关�
 
 ### Top-k 与 Top-p
 
-> **本节先看：** 下面先给出“Top-k 与 Top-p”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+> **本节先看：** Top-k 和 top-p 都是“先裁掉低概率长尾，再在剩下的候选中抽样”的过滤规则；先用手算例子理解概念，再对照 vLLM 的 Triton 与 PyTorch 实现差异。
 
-- **Top-k：** 按最大的 `top_k` 个分数设定筛选边界；没有边界并列时可理解为保留 `top_k` 个候选。
-- **Top-p：** 按概率从高到低保留，直到累计概率达到 `top_p`。
+- **Top-k：** 按最大的 `top_k` 个分数设定筛选边界；没有边界并列时保留 `top_k` 个候选。
+- **Top-p：** 按概率从高到低累加，保留最短的前缀使累计概率达到 `top_p`（常称 nucleus sampling）。
 
 仍使用 $\tau=1$ 的概率（上一节表中的第三列）：
 
@@ -859,116 +771,40 @@ D: 0.0152
 - $\tau=2$ 时概率是 $[57.93\%,\ 21.31\%,\ 12.93\%,\ 7.84\%]$：A+B 只有 $57.93\%+21.31\%=79.24\%<90\%$，还要加入 C，累计 $92.17\%\ge90\%$，所以保留 A、B、C。
   这说明 temperature 会间接改变 nucleus 的候选数量。
 
-**核对：**随书 `sample_logits()` 按降序累加概率取 nucleus、再按 `top_k` 截断、再对保留项重新归一化（`examples/ch01_minimal_inference.py:97-115`）；
-vLLM 里的实现和并列规则见下面的 `apply_top_k_top_p`。
+**核对：**随书 `sample_logits()`（`examples/ch01_minimal_inference.py`）先按降序累加概率取 nucleus、再按 `top_k` 截断并归一化，是便于阅读的教学写法；vLLM 的真实过滤顺序与并列规则如下。
 
-Top-k 与 top-p 最终都通过 mask 排除候选，并对保留项重新归一化。两者同时开启时，
-不能把“先截断并归一化，再用新概率计算另一个阈值”的教学捷径当成所有实现的精确
-语义；应查看固定 revision 的 `apply_top_k_top_p` 及其等价性测试。
+在 vLLM 中，同一 batch 内每行请求各自持有 `top_k` 与 `top_p`（`SamplingStates.add_request` 将 `top_k <= 0` 或大于词表的值规范为 `vocab_size` 表示“未启用”，`top_p = 1.0` 表示“未启用”）。每步采样时，`SamplingStates.get_top_k_top_p`（`vllm/v1/worker/gpu/sample/states.py`）先检查整批是否有任意请求启用了 `top_k` 或 `top_p`，再交给 `apply_top_k_top_p`（`vllm/v1/sample/ops/topk_topp_sampler.py`）按平台分发：
 
-边界并列时要看实现。当前 PyTorch 参考路径屏蔽的是“严格小于第 k 大分数”的项；
-例如 logits 为 `[4,2,2]`、`top_k=2`，两个分数为 2 的候选都可能保留，不能据此断言
-一定只剩两个 token。随书模型按排序后截取候选，是教学简化；其他 backend 的并列
-处理需分别核对，不能只凭 top-k 名称推断。v0.33.0（`4ba787ec`）的 Triton top-k-only 路径按索引打破第 k 位并列，
-保留恰好 k 项；PyTorch 参考实现可以额外保留并列项。对应测试只要求额外项确实与第 k 位同分，
-不再要求两条实现的候选数严格相同（`tests/v1/sample/test_topk_topp_sampler.py:181` 的注释）。
+- **GPU Triton 路径（`apply_top_k_top_p_triton`，`vllm/v1/sample/ops/topk_topp_triton.py`）：** 在支持的 CUDA / ROCm GPU 上直接完成 `top_k` 与 `top_p` 过滤：先**精确保留 `k` 个候选**（第 `k` 位并列时按最小 token 下标打破并列），再保留累计概率达到 `p` 的最短前缀，被排除的位置写成 $-\infty$。
+- **PyTorch 参考 / 回退路径（`apply_top_k_top_p_pytorch`）：** 在不支持 Triton 路径的平台或回退情形下使用（纯 top-k 时走 `apply_top_k_only`，部分 CPU 平台有对应优化算子）。它按分数排序后屏蔽“严格小于第 `k` 大分数”的项（`logits_sort < top_k_mask`），因此像 `[4,2,2]`、`top_k=2` 这类边界并列会全部保留。测试 `TestTritonTopkTopp._compare_results`（`tests/v1/sample/test_topk_topp_sampler.py`）明确允许参考路径在边界并列时多留同分项，而 Triton 路径保留恰好 `k` 项。
 
-[测试] `tests/v1/sample/test_topk_topp_sampler.py` - `TestTritonTopkTopp`
+[源码] `vllm/v1/worker/gpu/sample/states.py` - `SamplingStates.add_request`、`SamplingStates.get_top_k_top_p`
 
-[源码] `vllm/v1/sample/ops/topk_topp_sampler.py` - `apply_top_k_top_p_pytorch`、`apply_top_k_only`
-
-**批内有的请求只开 top-p 时，kernel 怎么分工。** 这一节只在 CUDA 上的 Triton 路径成立，是工程细节，不改变上面的
-采样语义。同一个 batch 里，每行请求可以有自己的 `top_k` 与 `top_p`：`top_k` 等于词表大小 $\lvert\mathcal V\rvert$ 表示
-“这一行没开 top-k”，`top_p` 等于 1 表示“没开 top-p”。vLLM 的 Triton 实现有两种 kernel：
-单体 kernel 同时处理 top-k 与 top-p（对带 top-k 的行很快）；当 batch 不超过 64（`_SPLIT_MAX_BATCH`，
-`vllm/v1/sample/ops/topk_topp_triton.py:986`）且开了 top-p 时，对“没开 top-k”的行改用分块的 split top-p 流水线，
-因为小 batch 下单体 kernel 的纯 top-p 路径受延迟限制。若 batch 里还混着带 top-k 的行，这些行先由单体 kernel 处理，
-之后**仅当确有纯 top-p 的行**才再补跑一遍 split top-p。MRV2 为此在每步算一个布尔值：
-
-$$
-\mathrm{has\_topp\_only\_rows}=\mathrm{do\_top\_p}\ \wedge\ \exists\, i:\ (\mathrm{top\_k}_i\ge\lvert\mathcal V\rvert\ \wedge\ \mathrm{top\_p}_i<1)
-$$
-
-**白话：**只要本批里至少有一行“没开 top-k 但开了 top-p”，就必须补跑；否则可以省掉这一遍。
-
-**其中：**$\mathrm{do\_top\_p}$、$\mathrm{has\_topp\_only\_rows}$ 是源码里布尔变量 `do_top_p`、`has_topp_only_rows` 的公式写法；
-
-- $\mathrm{top\_k}_i$：第 $i$ 行请求的 `top_k`，等于 $\lvert\mathcal V\rvert$ 表示该行没开 top-k；
-- $\mathrm{top\_p}_i$：第 $i$ 行请求的 `top_p`，范围 $(0,1]$，等于 1 表示该行没开 top-p；
-- $\lvert\mathcal V\rvert$：词表大小（logits 最后一维）；
-- $\mathrm{do\_top\_p}$：本批是否有任何一行 $\mathrm{top\_p}_i\ne 1$；
-- $\mathrm{has\_topp\_only\_rows}$：是否需要补跑 split top-p；
-- $\wedge$ 是“且”，$\exists\,i$ 是“存在某一行 $i$”，$i$ 是行号（本节局部字母）。
-
-**怎么算出来：**
-
-1. 一行“没开 top-k”：`SamplingStates` 把 `top_k <= 0` 或大于词表的值都存成词表大小（`vllm/v1/worker/gpu/sample/states.py:49-50`），所以“没开”等价于 $\mathrm{top\_k}_i\ge\lvert\mathcal V\rvert$；
-2. 一行“开了 top-p”就是 $\mathrm{top\_p}_i<1$；
-3. 两条同时成立的行就是“纯 top-p 行”；批里存在这样的行（$\exists\,i$，代码里是对布尔数组取 `np.any`），就必须补跑；
-4. 前面再乘一个 $\mathrm{do\_top\_p}$ 在数学上是多余的（有一行 $\mathrm{top\_p}_i<1$ 就一定有一行 $\mathrm{top\_p}_i\ne1$），
-   但 `do_top_p` 本来就要先算出来决定要不要传 `top_p`，写成 `and` 可以在整批都没开 top-p 时短路，少做一次数组比较。
-
-手算例子：$\lvert\mathcal V\rvert=100$，一批 4 行，$\mathrm{top\_k}=[100,100,5,100]$，$\mathrm{top\_p}=[0.9,1.0,0.9,1.0]$。$\mathrm{do\_top\_p}$ 为真（第 0、2 行不等于 1）；
-第 0 行 $\mathrm{top\_k}_0=100\ge\lvert\mathcal V\rvert$ 且 $\mathrm{top\_p}_0=0.9<1$，所以结果为真，要补跑。若换成 $\mathrm{top\_k}=[5,3]$、$\mathrm{top\_p}=[0.9,0.8]$，
-两行都开了 top-k，没有任何一行满足括号里的条件，结果为假，补跑被跳过；若所有行 $\mathrm{top\_p}=1$，$\mathrm{do\_top\_p}$ 为假，结果也为假。
-
-**核对：**`SamplingStates.get_top_k_top_p()`（`vllm/v1/worker/gpu/sample/states.py:105-121`）里 `do_top_p = np.any(top_p_np != 1.0)`，
-`has_topp_only_rows = bool(do_top_p and np.any((top_k_np >= vocab_size) & (top_p_np < 1.0)))`（`:118-120`）就是上面的公式；
-调用方 `apply_top_k_top_p_triton()` 末尾 `if use_split and has_topp_only_rows:` 才补跑 `_apply_topp_split`（`vllm/v1/sample/ops/topk_topp_triton.py:1723-1724`）。
-
-```mermaid
-flowchart TD
-    B["一批请求: 每行 top_k_i, top_p_i"] --> DO{"任意 top_p_i != 1 ?"}
-    DO -->|"否"| K1["只剩 top-k 路径, 无 top-p"]
-    DO -->|"是"| SMALL{"CUDA 且 batch <= 64 ?"}
-    SMALL -->|"否"| MONO["只用单体 kernel"]
-    SMALL -->|"是"| TKON{"本批有任何行开了 top-k ?"}
-    TKON -->|"否"| SPLIT["全部行走 split top-p"]
-    TKON -->|"是"| MONO2["单体 kernel 处理带 top-k 的行"]
-    MONO2 --> GATE{"has_topp_only_rows ?"}
-    GATE -->|"真: 存在 top_k_i>=vocab_size 且 top_p_i<1"| SPLIT2["再补跑 split top-p"]
-    GATE -->|"假"| SKIP["跳过补跑"]
-```
-
-> **读图方法：** 这是 Triton top-k/top-p 在一个 batch 内如何分工的决策图。先从上往下看三道条件：有没有 top-p、是不是小批量 CUDA、有没有带 top-k 的行；最后一个菱形就是上面公式的结果，它只决定“要不要多跑一遍 split top-p”。
-
-这个布尔值在 `SamplingStates.get_top_k_top_p()`（`vllm/v1/worker/gpu/sample/states.py:105`）里用 CPU 侧 numpy 数组
-一次算好，经 `apply_top_k_top_p(..., has_topp_only_rows=…)`（`vllm/v1/sample/ops/topk_topp_sampler.py:198`）传给
-`apply_top_k_top_p_triton()`（`vllm/v1/sample/ops/topk_topp_triton.py:1618`），其函数 docstring 明确要求：
-只要有行满足 $\mathrm{top\_p}<1$ 且 $\mathrm{top\_k}\ge\lvert\mathcal V\rvert$，调用方必须传 `True`，否则这样的行会得不到 top-p。默认值是 `True`（保守）。
-上游提交：[7b6310c10](https://github.com/vllm-project/vllm/commit/7b6310c10)（[#61996](https://github.com/vllm-project/vllm/pull/61996)）。
-同一区间内 split top-p 还修了两个正确性问题：第 k 位并列时的“并列配额”现在能跨 block 累计
-（[ce49c47cb](https://github.com/vllm-project/vllm/commit/ce49c47cb)，[#62046](https://github.com/vllm-project/vllm/pull/62046)，
-测试 `test_topp_ties_across_blocks`）；logits 极大时 split top-p 不再把整行屏蔽掉
-（[852989f58](https://github.com/vllm-project/vllm/commit/852989f58)，[#58231](https://github.com/vllm-project/vllm/pull/58231)）。
-
-[源码] `vllm/v1/worker/gpu/sample/states.py` - `SamplingStates.get_top_k_top_p`
+[源码] `vllm/v1/sample/ops/topk_topp_sampler.py` - `apply_top_k_top_p`、`apply_top_k_top_p_pytorch`、`apply_top_k_only`
 
 [源码] `vllm/v1/sample/ops/topk_topp_triton.py` - `apply_top_k_top_p_triton`
 
+[测试] `tests/v1/sample/test_topk_topp_sampler.py` - `TestTritonTopkTopp`、`test_topk_impl_equivalence`
+
 ### Penalty、Bias 与约束
 
-生产请求通常不只有 temperature、top-k 和 top-p：
+生产请求通常不只有 temperature、top-k 和 top-p，还会叠加多种控制参数：
 
 | 参数或约束 | 作用对象 | 直觉 |
 |---|---|---|
-| presence penalty | 是否在已生成输出中出现过 | 出现过一次就调整，鼓励或抑制重复主题 |
-| frequency penalty | 在已生成输出中的出现次数 | 出现越多，调整越多 |
-| repetition penalty | prompt 与输出中的已有 token | 按 logit 符号和倍率改变重复倾向 |
+| presence penalty | 是否在已生成输出中出现过 | 出现过一次就扣分，鼓励或抑制重复主题 |
+| frequency penalty | 在已生成输出中的出现次数 | 出现越多，扣分越多 |
+| repetition penalty | prompt 与输出中的已有 token | 按 logit 符号做倍率缩放，改变重复倾向 |
 | logit bias | 指定 token IDs | 人工提高或降低候选分数 |
-| allowed token IDs | 候选集合 | 只允许白名单 token |
-| bad words | token 序列 | 在即将拼成禁用词时，屏蔽该序列的末尾 token |
-| structured output mask | 语法允许集合 | 只保留当前语法状态允许的 token |
+| allowed token IDs | 候选集合 | 只允许白名单 token，其余屏蔽 |
+| bad words | token 序列 | 即将拼出禁用词时，屏蔽末尾 token |
+| structured output mask | 语法允许集合 | 只保留当前 JSON/正则语法状态允许的 token |
 
-presence/frequency 的计数范围是输出；repetition 还会考虑 prompt。一个 token
-只在输入中出现、尚未生成时，不能据此给它加 presence/frequency penalty。
+注意 `presence_penalty` / `frequency_penalty` 只统计**已生成的输出**，而 `repetition_penalty` 同时覆盖 **prompt 与输出**。在 GPU 路径的 `PenaltiesState` 与 `_penalties_kernel`（`vllm/v1/worker/gpu/sample/penalties.py`）中，这两类历史被分别记录在 `prompt_bin_mask`（位图）和 `output_bin_counts`（输出频次）里：一个 token 只出现在 prompt 而未在输出中出现时，只会触发 `repetition_penalty`，不会触发 presence/frequency penalty。
 
-[源码] `vllm/model_executor/layers/utils.py` - `apply_penalties`
+[源码] `vllm/v1/worker/gpu/sample/penalties.py` - `PenaltiesState`、`apply_penalties`、`_penalties_kernel`
 
-[源码] `vllm/v1/worker/gpu/sample/penalties.py` - `_penalties_kernel`
-
-这些操作不是纯粹的“语言模型概率”。它们在模型给出 logits 后改变可选集合或分数，
-因此同一模型、同一上下文可以因请求参数不同而输出不同 token。
+这些操作不是纯粹的“语言模型概率”，而是在模型给出 logits 之后按固定流水线逐步改写可选集合或分数。下图展示了 vLLM GPU 路径中一次采样的执行顺序：
 
 ```mermaid
 flowchart TD
@@ -989,42 +825,22 @@ flowchart TD
     Noise --> Token
 ```
 
-> **读图方法：** 这是“Penalty、Bias 与约束”的流程图，按 MRV2 的 `Sampler` 调用顺序画。先从上向下只追一条主路径：前一步产出的 logits 交给下一步，每个方框只改写 logits，最后一步才选出 token；第二遍再看末尾的菱形，它说明 greedy 和随机采样共用同一个 `gumbel_sample` 入口，只差“要不要加噪声”。grammar bitmask 不在 `Sampler` 里，而是在调用 `Sampler` 之前由 Model Runner 就地写入 logits（见第 07 章）。图中省略 logprobs、spec decode 的 rejection sampler 以及 FlashInfer/XPU 的 fused 分支。
+> **读图方法：** 从上往下沿主线读：每个方框都在就地改写 logits，直到最底部的 `gumbel_sample` 才真正选出 `next token ID`。注意两点：第一，`grammar bitmask` 在进入 `Sampler` 之前就由 `GPUModelRunner.sample` 写入 logits；第二，末尾的菱形说明 greedy 与随机采样共用同一个 `gumbel_sample` 入口，只差“是否叠加 Gumbel 噪声”。图中省略了 logprobs 计算、spec decode 的 rejection sampler 以及 FlashInfer/XPU 的 fused 分支。
 
-从 v0.33.0 之后的 main 起，第一代 Model Runner（Model Runner V1，简称 MRV1）已被 `aac1b2a4f3`（#63373，`[Core] Remove Model Runner V1`）整体删除，`v1/sample/sampler.py` 里的旧 `Sampler` 和 `apply_logits_processors` 都不再存在；这个 revision（`05caae03`）里只剩 MRV2 一套采样实现。上面的图就是它的顺序，对应源码如下：
+对照 `Sampler`（`vllm/v1/worker/gpu/sample/sampler.py`），这条流水线有四个初学者最值得记住的工程设计：
 
-- 第二代 Model Runner（Model Runner V2，简称 MRV2，位于 `vllm/v1/worker/gpu/model_runner.py`）把 sampling state、penalty、bad words、logprob 等拆到
-  `vllm/v1/worker/gpu/sample/`，并大量使用 Triton 实现。`Sampler.__init__`（`vllm/v1/worker/gpu/sample/sampler.py:43`）
-  按固定顺序构造 `logits_processors` 列表：bias（含 allowed token IDs 与 `min_tokens` 对应的 stop token 屏蔽，
-  `logit_bias.py` 的 `LogitBiasState`）→ penalties → bad words → 用户配置的 custom processors；源码注释写明
-  “bias 加分、penalty 按倍率缩放，二者不可交换”。`Sampler.apply_sampling_params`（`:223`）逐个调用
-  `processor.apply(logits, ctx)`，然后应用 thinking budget（思考预算掩码）、temperature、min-p；默认在此继续应用
-  top-k/top-p；但正常 `sample()`（`:275`）调用始终传入 `skip_top_k_top_p=True`，先延后过滤，
-  再由 `_sample_random`（`:325`）的 fused kernel 或非 fused `apply_top_k_top_p` 分支执行。
-  先加分再按倍率惩罚，通常不等于反过来。thinking budget 放在自定义 processor 后，避免它强制的结束标记被后续自定义逻辑覆盖。
-- `Sampler.__call__`（`:131`）是入口：先（可选）统计 NaN，再调用 `sample()`，最后组装 logprobs、`num_sampled` 与 `SamplerOutput`。
-  没有任何请求需要 logits 处理时，`apply_sampling_params` 在 `:235` 直接返回原 logits，不做 FP32 拷贝。
-- MRV2 可以使用 Gumbel sampling 等方法避免简单地“先物化完整 softmax 再抽样”。
-  `_sample_random` 还可走 FlashInfer 或 XPU fused sampler，但需同时满足能力门控与
-  batch 条件：例如有 greedy 请求、显式 seed 或需要 processed logprobs 时，不走该
-  fused 分支。不能把“支持某 backend”理解为每个 batch 都选择它。
-- greedy 与随机采样在 MRV2 里不是两条独立路径：temperature 为 0（或 1）的请求，temperature kernel 提前返回
-  不改 logits（`vllm/v1/worker/gpu/sample/gumbel.py:34`），`gumbel_noised_argmax`（`:172`）在 `temp == 0` 时不加噪声，
-  退化为普通 argmax；温度大于 0 才加 Gumbel 噪声。
+1. **不可交换的顺序固定在 `Sampler.__init__` 中：** 内置处理器列表固定为 `LogitBiasState`（`logit_bias.py`，含 `logit_bias`、`allowed_token_ids` 与 `min_tokens` 对应的 stop token 屏蔽）→ `PenaltiesState`（`penalties.py`）→ `BadWordsState`（`bad_words.py`）→ 用户自定义的 `custom_logits_processors`。因为 bias 是加法而 repetition penalty 是乘法缩放，两者不能随意调换顺序。`ThinkingBudgetState`（思考预算掩码）放在自定义 processor 之后，防止强制结束思考的 token 被覆盖。
+2. **零开销快路径：** 在 `Sampler.apply_sampling_params` 中，如果本批没有任何请求需要修改 logits（`needs_logits_processing` 全为假），就直接返回原始 logits，不做 FP32 拷贝，也不启动这些处理 kernel。
+3. **不物化整张 softmax 概率表：** 默认的 `Sampler.sample` 会先传 `skip_top_k_top_p=True` 完成前面的处理，再把 top-k/top-p 延后到 `_sample_random`：当硬件支持 FlashInfer 或 XPU fused sampler，且本批满足条件（使用了 top-k/top-p、没有 greedy 请求、没有显式 per-request `seed`、且不需要返回处理后的 logprobs）时，直接调用 `flashinfer_sample` 或 `xpu_sample` 一步完成过滤与采样；否则执行 `apply_top_k_top_p` 后交给 `gumbel_sample`（通过 Gumbel-max 技巧直接对加噪 logits 做 argmax，同样无需构造完整概率表）。
+4. **自定义 processor 的状态边界：** 自定义处理器继承 `LogitsProcessor`（`vllm/v1/worker/gpu/sample/logits_processor/interface.py`），每次 `apply(logits, ctx)` 收到的 `LogitsContext` 按 logits 行组织（speculative decoding 下一个请求可能占多行）；持久状态按复用的 request slot 保存，因此 `add_request` 必须完整重置该槽位，避免串用上一个请求的状态。
 
-[源码] `vllm/v1/worker/gpu/sample/sampler.py` - `Sampler.__init__`、`Sampler.__call__`、
-`apply_sampling_params`、`sample`、`_sample_random`
+[源码] `vllm/v1/worker/gpu/sample/sampler.py` - `Sampler.__init__`、`Sampler.__call__`、`apply_sampling_params`、`sample`、`_sample_random`
 
 [源码] `vllm/v1/worker/gpu/sample/gumbel.py` - `_temperature_kernel`、`gumbel_noised_argmax`、`gumbel_sample`
 
-custom processor 收到的 `LogitsContext` 按 logits 行描述 batch，不保证一行就是一个
-独立请求；speculative decoding 下同一请求可占多行。持久状态按 request slot 保存，
-slot 会复用，`add_request` 必须重新初始化，不能把上一请求的状态带给下一请求。
+[源码] `vllm/v1/worker/gpu/sample/logits_processor/interface.py` - `LogitsContext`、`LogitsProcessor.add_request`、`LogitsProcessor.apply`
 
-[源码] `vllm/v1/worker/gpu/sample/logits_processor/interface.py` -
-`LogitsContext`、`LogitsProcessor.add_request`、`LogitsProcessor.apply`
-
-因此源码阅读时要区分三层：参数语义、数学等价形式、实际 kernel 实现。
+因此阅读采样源码时要区分三层：用户看到的**参数语义**、背后的**数学等价形式**（如 Gumbel-max 等价于按 softmax 概率抽样），以及**具体硬件 kernel 的实现**。
 
 ## 1.6 Prefill 与 Decode
 
@@ -1038,8 +854,8 @@ slot 会复用，`add_request` 必须重新初始化，不能把上一请求的�
 
 Prefill 处理尚未计算的 prompt token。先看不分块、无前缀命中的简化情况：一次提交
 全部 prompt token。每个位置通过 causal mask 读取自己和之前的位置，生成
-所有层的初始 K/V。通常只需要最后一个有效位置的 logits 来选择首个输出 token；若
-请求 prompt logprobs，则还可能保留其他位置的 logits 结果。
+所有层的初始 K/V。采样阶段只取尾部位置的 logits 选择首个输出 token；若请求
+`prompt_logprobs`，还会在采样之后对 prompt 位置的 hidden states 分块另算 logits（见 1.9 节第六步）。
 
 ### Decode
 
@@ -1064,11 +880,11 @@ sequenceDiagram
     S-->>CPU: sample t5
 ```
 
-> **读图方法：** 这是“Decode”的时序图。先从左到右确认参与者分别负责什么，再从上到下追踪消息；第一遍只看正常路径，第二遍再看返回、异步消息和失败分支。
+> **读图方法：** 按时间从上往下读，把四条竖线看成四个角色：前四条消息是一次 prefill（一次算完 4 个 prompt token，写 0..3 号 KV，只用最后一个位置采样出 `t4`）；后五条消息是紧接着的一次 decode（只送入 `t4`，从 KV Cache 读回 0..3 号历史并追加 4 号，再采样出 `t5`）。留意新 token `t4` 是在采样后的**下一轮** forward 才写入 KV Cache 的。
 
 ### 两类工作负载为什么不同
 
-> **本节先看：** 下面先用表格整理“两类工作负载为什么不同”。先横向比较每一列解决的问题和适用边界，再把具体名称映射到源码。
+把 prefill 和 decode 放到同一张表里横向对比，最容易看出两者为什么对硬件提出完全不同的要求：
 
 | 对比项 | Prefill | Decode |
 |---|---|---|
@@ -1127,8 +943,7 @@ $S_r$ 是请求 $r$ 本 step 之后的序列长度；$\mathrm{qsl}_r$ 是 `query
 3. 序列长度：已有上下文加本步新 token，$S_r=N_{\mathrm{ctx},r}+N_{q,r}$，得 $0+4=4$、$37+1=38$、$100+2=102$，即 `[4,38,102]`；
 4. 每个 token 的位置：请求 $r$ 的第 $k$ 个新 token（$k$ 从 0 起）位置是 $N_{\mathrm{ctx},r}+k$，所以 R1 的位置是 37，R2 的是 100、101，与上面 `input_ids` 里的 `r1t37`、`r2t100`、`r2t101` 一致。
 
-**核对：**GPU Model Runner 的 `prepare_inputs`（`vllm/v1/worker/gpu/model_runner.py:1458`）用 `np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])`
-算起点（`:1533-1535`，`query_start_loc_np[0] = 0`）；序列长度在 `_prepare_pos_seq_lens_kernel` 里 `seq_len = num_computed_tokens + query_len`（`vllm/v1/worker/gpu/input_batch.py:383`）。
+**核对：**`GPUModelRunner.prepare_inputs`（`vllm/v1/worker/gpu/model_runner.py`）对 `num_scheduled_tokens_np` 做前缀和 `np.cumsum(..., out=query_start_loc_np[1 : num_reqs + 1])`（第 0 项为 0）；`_prepare_pos_seq_lens_kernel`（`vllm/v1/worker/gpu/input_batch.py`）则按 `seq_len = num_computed_tokens + query_len` 算出各请求的当前序列长度。
 
 仅凭这 7 个 token 无法恢复请求边界，因此还必须有：
 
@@ -1151,7 +966,7 @@ flowchart LR
     Meta --> Kernel
 ```
 
-> **读图方法：** 这张图用于压缩“用三个请求理解扁平 Token Batch”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 从左往右分上下两条线看：上面一路把三个请求的本步新 token 拼成总长度 `T=7` 的扁平输入；下面一路把请求起点、总长度、block table 和 slot mapping 装进 `attention metadata`。两条线在最右侧的 `attention backend` 汇合——没有下面那路元数据，kernel 就分不清这 7 个 token 各自属于谁。
 
 这正是 vLLM 源码比普通 Transformer 教程复杂的原因：数学公式往往只写一个规则
 矩阵，而推理系统必须描述每个 token 属于谁、能读哪些历史、写到哪里。
@@ -1178,7 +993,7 @@ multi-token prediction 等机制可以让一个请求在 step 中处理多个 to
 
 ## 1.7 KV Cache 为什么有效
 
-> **本节先看：** 本节要回答：**KV Cache 为什么有效**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+> **本节先看：** 本节回答两个关键问题：KV Cache 为什么能大幅减少重复计算？为什么它又会很快吃光显存？
 
 ### 没有缓存会重复什么
 
@@ -1201,7 +1016,7 @@ flowchart TB
     end
 ```
 
-> **读图方法：** 这是“没有缓存会重复什么”的流程图。先从上向下只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 左右对照看两个框：左边没有缓存时，每多生成一个 token 都要把整条序列从头重算一遍；右边有缓存时，prompt 只在 prefill 算一次，后面每步只算新来的单个 token，同时通过虚线从 `cached K/V` 读取历史并把新算出的 K/V 追加进去。
 
 缓存后，历史 K/V 不需要重新投影，但新 Query 仍要与历史 Keys 做 attention，并读取
 历史 Values。因此 KV Cache 消除了重复投影和历史层计算，却没有让 decode 成为常数
@@ -1228,9 +1043,7 @@ $q_{t+1}$，不需要读取历史 $q_t$。相反，历史 $k_t,v_t$ 会在未来
 3. 算例：4 个 token 的 prompt（位置 0 到 3）生成第 5 个 token（位置 4）时，需要 $q_4$ 和 $k_0,\dots,k_4$、$v_0,\dots,v_4$；再下一步需要 $q_5$ 和 $k_0,\dots,k_5$、$v_0,\dots,v_5$。
    整个过程里没有任何一步重新用到 $q_0,\dots,q_3$，而 $k_0,v_0$ 在每一步都被读取。
 
-**核对：**`LlamaAttention.forward` 只把当前 step 的 `q, k, v` 交给 `Attention`，由它把新的 K/V 写进缓存、从缓存读历史 K/V（下面两条 `[源码]`）；缓存的对象是 K 和 V，没有为历史 Q 设置缓存。
-
-[源码] `vllm/model_executor/models/llama.py` - `LlamaAttention.forward`
+**核对：**模型侧把当前 step 的 `q, k, v` 交给通用 `Attention` 层（完整调用链见 1.9 节），由 `Attention` 把新 K/V 写入缓存并读取历史 K/V；缓存的对象只有 K 和 V，没有为历史 Q 分配缓存。
 
 [源码] `vllm/model_executor/layers/attention/attention.py` - `Attention.forward`、`unified_kv_cache_update`
 
@@ -1258,7 +1071,7 @@ $\frac{S(S+1)}{2}$ 次。带缓存的一个 decode token 只新增约 $S$ 次点
    共 $31\times(129+159)/2=31\times144=4464$ 次；合计 $8256+4464=12720$；
 3. 比值 $333136/12720\approx26.2$。
 
-**核对：**`attention_score_counts(128, 32)`（`examples/ch01_minimal_inference.py:217-227`）按上面两条逐项求和，运行 `python3 examples/ch01_minimal_inference.py` 打印 `no-cache=333136, cached=12720`（见 1.8 节的实际观察）。
+**核对：**`attention_score_counts(128, 32)`（`examples/ch01_minimal_inference.py`）按上面两条逐项求和，运行 `python3 examples/ch01_minimal_inference.py` 打印 `no-cache=333136, cached=12720`（见 1.8 节）。
 
 这里的数字只统计教学模型中的 QK score，不包含 QKV projection、MLP、kernel launch、
 显存访问和 batch 效率，不能当作 26 倍端到端加速结论。
@@ -1290,11 +1103,7 @@ $$
 
 单位检查：元素数 × byte/元素 = byte，每个 token 各存一份，所以是 byte/token。
 
-**核对：**vLLM 的 `AttentionSpec` 只有一个 `num_kv_heads`，K 与 V 的 head 数相同，二者的宽度分别是 `head_size`、`head_size_v`
-（`head_size_v` 缺省等于 `head_size`，`vllm/v1/kv_cache_interface.py:563-592`）；一个 page 的字节数是
-`num_heads * num_states * (head_size + head_size_v) * dtype_size`（`state_content_size_bytes` 与 `unpadded_page_size_bytes`，`:601-609`），
-其中 `num_states` 默认等于 `block_size`（`:262-266`）。除以 `block_size` 就是一层一个 token 的字节数 $H_{\mathrm{kv}}(d_k+d_v)\,b_{\mathrm{elem}}$，再乘 $L$ 层就是上式
-（$H_k=H_v=H_{\mathrm{kv}}$；上式允许 $H_k\ne H_v$ 只是更一般的写法）。
+**核对：**vLLM 的 `AttentionSpec`（`vllm/v1/kv_cache_interface.py`）只有一个 `num_kv_heads`，K 与 V 的宽度分别是 `head_size`、`head_size_v`（`head_size_v` 缺省等于 `head_size`）；通过 `AttentionSpec.state_content_size_bytes` 与 `KVCacheSpec.unpadded_page_size_bytes`，一个标准密集 attention page 的未填充字节数为 `num_heads * num_states * (head_size + head_size_v) * get_dtype_size(dtype)`（其中 `tokens_per_state=1` 时 `num_states` 等于 `block_size`）。除以 `block_size` 就是一层一个 token 的字节数 $H_{\mathrm{kv}}(d_k+d_v)\,b_{\mathrm{elem}}$，再乘 $L$ 层即得上式（$H_k=H_v=H_{\mathrm{kv}}$；上式允许 $H_k\ne H_v$ 是更一般的写法）。
 
 普通 Llama 类 attention 中 Key/Value 通常拥有相同的 head 数和 head size，于是简化为：
 
@@ -1314,14 +1123,7 @@ $$
 上述两式都以逐层保存普通 K/V 张量为前提。通用 `Attention` 接口允许 `head_size_v`
 与 `head_size` 不同，此时应使用第一式，不能机械套用 `2×` 简式。
 
-MLA（多头潜在注意力）需要另看实际缓存表示：当前 `MLAAttentionSpec` 使用单份潜在
-状态，并将 `head_size_v` 设为 0（`vllm/v1/kv_cache_interface.py:759`）；还可能包含量化和对齐开销。不能把模型的 Query/Key/Value
-维度直接代入普通 K/V 公式来估算 MLA 显存，应读取实际 spec 的 `page_size_bytes`。
-
-上述公式的 $b_{\mathrm{elem}}$ 假设每个元素占整数个字节。v0.33.0 起 `--kv-cache-dtype` 可由平台通过
-`register_kv_cache_dtype()` 注册新名字（[9499c949b](https://github.com/vllm-project/vllm/commit/9499c949b)，
-[#52670](https://github.com/vllm-project/vllm/pull/52670)），其存储布局、量化 scale 和对齐由各 spec/backend 决定，
-因此不能再默认用元素字节数估算；以实际 spec 的 `page_size_bytes` 为准。
+对于 MLA（多头潜在注意力），`MLAAttentionSpec`（`vllm/v1/kv_cache_interface.py`）只缓存单份潜在状态，并将 `head_size_v` 设为 0，不能把普通 K/V 公式直接套用到 MLA 上。同样地，上述公式中的 $b_{\mathrm{elem}}$ 假设每个元素占整数个字节；若使用量化 KV（如 FP8）或其他自定义存储格式，还会涉及额外 scale、打包或对齐开销，真实占用均应以对应 `KVCacheSpec.page_size_bytes` 为准。
 
 [源码] `vllm/model_executor/layers/attention/attention.py` - `Attention.__init__`
 
@@ -1416,7 +1218,7 @@ pipeline/tensor parallel、KV dtype、滑动窗口、MLA、Mamba、prefix sharin
 
 ### 公式还没有包含什么
 
-> **本节先看：** 下面先给出“公式还没有包含什么”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+上面的容量公式只计算理想连续存放的 K/V 数值本身；真实 GPU 显存占用还会受到下面六项因素的修正：
 
 - **Block 对齐：** 最后一个 block 可能只使用部分 token slots。
 - **Tensor Parallel：** KV heads 可能分片，也可能在 KV head 少于 TP size 时复制，
@@ -1450,7 +1252,7 @@ causal attention、KV Cache 和 temperature/top-k/top-p sampling。权重由固�
 
 ### 关键接口
 
-> **本节先看：** 下面的代码或调用链只保留“关键接口”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+整个教学模型对外只暴露三个核心方法，用来直接对照“完整重算”与“prefill + 缓存 decode”两条路径：
 
 ```python
 full_logits = model.forward_full(token_ids)
@@ -1472,7 +1274,7 @@ next_logits = model.decode_one(next_token_id, cache)
 | `_qkv` | RMSNorm、QKV projection、RoPE | fused QKV、多个 heads、TP shard、custom RoPE op |
 | `_finish_layer` 前半 | attention score、softmax、Value 聚合 | backend metadata、KV blocks、Flash/Triton/CUDA kernel |
 | `_finish_layer` 后半 | output projection、residual、gated MLP | fused activation、quantization、TP collective |
-| `_logits` | LM head | vocab parallel projection、gather 或 local logits |
+| `_logits` | LM head | vocab parallel projection、TP gather |
 | `prefill` | prompt forward 和初始缓存 | packed tokens、chunked prefill、prefix cache |
 | `decode_one` | 单 token cached decode | continuous batching、多请求、speculative tokens |
 | `sample_logits` | temperature/top-k/top-p | per-request states、penalties、Triton/Gumbel/FlashInfer |
@@ -1492,7 +1294,7 @@ assert max_abs_diff(cached, recomputed) < 1e-12
 
 ### 逐步阅读 `prefill`
 
-> **本节先看：** 下面先给出“逐步阅读 `prefill`”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+打开 `ToyDecoder.prefill()`，可以看到一次 prompt 前向按下面五步完成计算并建立初始缓存：
 
 1. 每个 token 经过 `_qkv`，得到带位置的 Query/Key 和 Value。
 2. 所有 Key/Value 保存到 cache；它们将在未来 decode 中重复读取。
@@ -1502,7 +1304,7 @@ assert max_abs_diff(cached, recomputed) < 1e-12
 
 ### 逐步阅读 `decode_one`
 
-> **本节先看：** 下面先给出“逐步阅读 `decode_one`”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+随后的 `ToyDecoder.decode_one()` 每次只接一个新 token，沿着下面五步复用已有缓存：
 
 1. `position=len(keys)`，因此新 token 的位置紧跟缓存末尾。
 2. 只计算新 token 的 Query/Key/Value。
@@ -1515,7 +1317,7 @@ assert max_abs_diff(cached, recomputed) < 1e-12
 
 ### 运行命令
 
-> **本节先看：** 下面的代码或调用链只保留“运行命令”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+在仓库根目录执行下面四条命令，即可复现教学推理器、数值推导脚本以及全部 6 个单元测试：
 
 ```bash
 python3 examples/ch01_minimal_inference.py
@@ -1524,27 +1326,25 @@ python3 examples/ch01_numerical_walkthrough.py
 python3 -m unittest tests/test_ch01_numerical_walkthrough.py
 ```
 
-### 2026-09-07 实际观察
+### 实际运行观察
 
-> **本节先看：** 下面的代码或调用链只保留“2026-09-07 实际观察”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+运行上面四条命令，可以看到如下输出（与 [完整实验记录](../../experiments/ch01-minimal-inference.md) 一致）：
 
 ```text
 prompt: <bos> 我 喜欢 读
-prefill cache entries per layer: 4
+prefill: cache entries per layer=4, max cached/full diff=0.00e+00, sampled=5:学习
 decode step 1: max cached/full diff=0.00e+00, sampled=5:学习
-decode step 2: max cached/full diff=0.00e+00, sampled=5:学习
+decode step 2: max cached/full diff=0.00e+00, sampled=6:。
 decode step 3: max cached/full diff=0.00e+00, sampled=6:。
 QK score count example (P=128, G=32): no-cache=333136, cached=12720
 ```
 
-脚本输出里的 `P`、`G` 就是正文的 $N_{\mathrm{prompt}}=128$、$N_{\mathrm{out}}=32$。
+脚本输出里的 `P`、`G` 就是正文的 $N_{\mathrm{prompt}}=128$、$N_{\mathrm{out}}=32$。prefill 先用最后位置的 logits 采样出第 1 个输出 token，随后的 3 次 decode 迭代每次都将 `decode_one()` 与完整重算 `forward_full()` 比对，最大绝对误差均为 0；4 个单元测试覆盖了 prefill 全位置一致性、连续 decode 一致性、`temperature=0` greedy 和 `top_k=1`。
 
-缓存路径与完整重算在三个 decode step 上得到相同 logits，最大绝对误差为 0。测试还
-覆盖 prefill 全位置一致性、连续 decode 一致性、temperature=0 greedy 和 top-k=1。
-
-数值推导脚本同时复现了正文使用的 temperature 与 attention 表：
+数值推导脚本则复现了正文的 temperature 与手算 attention 表（输出里的 `T=0.5` 等标签对应正文中的温度 $\tau$，而非 token 数 `T`）：
 
 ```text
+temperature distributions for logits [4, 2, 1, 0]
 T=0.5: [0.9793, 0.0179, 0.0024, 0.0003]
 T=1.0: [0.8310, 0.1125, 0.0414, 0.0152]
 T=2.0: [0.5793, 0.2131, 0.1293, 0.0784]
@@ -1553,54 +1353,35 @@ attention probabilities: [0.3199, 0.2246, 0.4555]
 attention output: [1.2309, 0.9047]
 ```
 
-脚本输出里的 `T=0.5` 等标签是温度 $\tau$（正文表格里写作 $\tau=0.5$），不是 token 数 `T`。
+### 怎样正确解读这个最小实验
 
-### 实验限制
+这个纯 Python 实现只用一层、单 head、Python 列表和随机权重，目的是验证**计算结构与数学等价性**，而不是模拟 GPU 性能：
 
-> **本节先看：** 下面先给出“实验限制”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
-
-- 使用 Python list 和循环，没有 GPU kernel，也不代表真实性能。
-- 只有一层、一个 head，没有 GQA、TP、PagedAttention 和动态 batch。
-- 使用随机权重，生成 token 只用于验证流程。
-- `prefill` 的 Python 写法仍逐位置完成聚合；真实 backend 会并行处理大量 token。
-
-### 实验结果应该怎样解释
-
-本章实验能证明：
-
-- 给定同一权重和输入，教学模型的 cached/full 路径数学等价。
-- causal attention、temperature 和 Value 加权的数值与公式一致。
-- KV Cache 能减少教学计数中的重复 QK 工作。
-
-它不能证明：
-
-- vLLM 在某张 GPU 上必然获得相同倍数的性能提升。
-- 任意 attention backend 都逐 bit 一致。
-- Python lists 的 cache 布局与 PagedAttention 物理布局相同。
-- 随机权重模型的 token 输出具有语言质量。
+- **它能证明：** 给定同一权重和输入，cached 与 full 重算路径数学等价；causal attention、temperature 和 Value 加权的数值与公式一致；KV Cache 确实减少了教学计数中的重复 QK 点积。
+- **它不能证明：** vLLM 在真实 GPU 上一定有相同倍数的端到端加速；不同低精度 GPU kernel 逐 bit 相同；Python list 的内存布局等价于 PagedAttention 的分页物理布局；或随机权重模型具备语言质量。
 
 ## 1.9 映射到当前 vLLM 源码
 
-> **本节先看：** 本节要回答：**映射到当前 vLLM 源码**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+> **本节先看：** 前面几节已经把原理和手算闭环讲完，本节负责把每个概念准确挂到 vLLM 的真实类和方法上。第一遍阅读只需记住“哪一层负责什么”，不必一次背完所有内部参数。
 
 ### 最小源码地图
 
-> **本节先看：** 下面先用表格整理“最小源码地图”。先横向比较每一列解决的问题和适用边界，再把具体名称映射到源码。
+> **本节先看：** 先用这张表建立“概念 -> 源码文件与类”的对照，后面七步会按一次前向到采样的顺序逐个拆开。
 
 | 教学概念 | 当前源码入口 | 作用 |
 |---|---|---|
 | Llama 模型主体 | `vllm/model_executor/models/llama.py::LlamaModel` | embedding、decoder layers、final norm |
-| 单层 decoder | `vllm/model_executor/models/llama.py::LlamaDecoderLayer` | attention/MLP/residual/RMSNorm |
-| QKV 与 RoPE | `vllm/model_executor/models/llama.py::LlamaAttention` | QKV projection、split、RoPE、attention |
-| 通用 attention 层 | `vllm/model_executor/layers/attention/attention.py::Attention` | KV 写入、backend attention、输出 |
-| LM head/logits | `vllm/model_executor/models/llama.py::LlamaForCausalLM.compute_logits` | hidden states 投影到 vocabulary |
-| Logits processor | `vllm/model_executor/layers/logits_processor.py::LogitsProcessor` | 并行 LM head 与 logits 处理 |
-| 用户采样参数 | `vllm/sampling_params.py::SamplingParams` | temperature、top-k、top-p、penalties 等 |
-| 采样（MRV2） | `vllm/v1/worker/gpu/sample/sampler.py::Sampler` | stateful、Triton-oriented 的 logits 处理与采样；MRV1 的 `v1/sample/sampler.py` 已在 #63373 删除 |
+| 单层 decoder | `vllm/model_executor/models/llama.py::LlamaDecoderLayer` | attention、MLP、residual 与 fused RMSNorm |
+| QKV 与 RoPE | `vllm/model_executor/models/llama.py::LlamaAttention` | QKV projection、split、RoPE、attention、output projection |
+| 通用 attention 层 | `vllm/model_executor/layers/attention/attention.py::Attention` | 选择 backend、写 KV Cache、执行 attention |
+| LM head / logits | `vllm/model_executor/models/llama.py::LlamaForCausalLM.compute_logits` | hidden states 投影到词表分数 |
+| Logits processor（LM head 侧） | `vllm/model_executor/layers/logits_processor.py::LogitsProcessor` | 并行 LM head、TP gather、vocab padding 裁剪、soft cap 与 scale |
+| 用户采样参数 | `vllm/sampling_params.py::SamplingParams` | temperature、top-k、top-p、penalties 等参数规范化与校验 |
+| GPU 采样器 | `vllm/v1/worker/gpu/sample/sampler.py::Sampler` | 维护每请求采样状态并执行 logits 处理、过滤与采样（设计见 `docs/design/model_runner_v2.md`） |
 
 ### 模型内部调用链
 
-> **本节先看：** 这一小节先用图建立“模型内部调用链”的整体路径。先找输入、关键状态和输出，再阅读图后的源码解释，不必一开始记住全部节点。
+> **本节先看：** 下图把一次模型前向和采样串成一条调用链。先从上往下记住“Model Runner 调模型 -> 模型输出 hidden states -> 算 logits -> Sampler 选 token”，第二遍再核对中间拆出的子模块。
 
 ```mermaid
 flowchart TD
@@ -1616,63 +1397,35 @@ flowchart TD
     LM --> Hidden[final hidden states]
     Hidden --> CL[LlamaForCausalLM.compute_logits]
     CL --> Logits[logits]
-    Logits --> Sampler[MRV2 Sampler]
+    Logits --> Sampler[GPU Sampler]
     Sampler --> IDs[sampled token IDs]
 ```
 
-> **读图方法：** 这张图用于压缩“模型内部调用链”的整体关系。先从上向下找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 从顶部的 `GPUModelRunner` 一路向下读：上半段是模型主体（逐层做 attention 和 MLP），产出 `final hidden states`；下半段先把需要采样的位置通过 `compute_logits` 投影成 `logits`，再交给 `GPU Sampler` 选出 `sampled token IDs`。注意模型 `forward` 在 `final hidden states` 处就结束了，sampling 并不在模型类内部。
 
-图中的 attention backend 与 sampler 内部仍有配置分支（例如 FlashInfer fused sampler 的门控）。
-本章只确认概念接口，不在这里展开 kernel dispatch；`GPUModelRunner` 如今只有 MRV2 一个实现（`vllm/v1/worker/gpu/model_runner.py`），见第 07 章。
-
-### 关键源码事实
-
-以下行号只适用于本章固定 commit，长期定位应优先使用完整路径和符号名：
-
-1. `LlamaAttention.forward` 在 `vllm/model_executor/models/llama.py` 中执行 QKV projection，随后 split、
-   RoPE，再调用 `self.attn(q,k,v)`。
-2. `LlamaDecoderLayer.forward` 在 `vllm/model_executor/models/llama.py` 中体现两次 RMSNorm、attention、
-   MLP 与 residual 数据流。
-3. `LlamaModel.forward` 在 `vllm/model_executor/models/llama.py` 中遍历当前 PP rank 所拥有的 layers，
-   最后一个 PP rank 执行 final norm。
-4. `LlamaForCausalLM.forward` 返回模型输出：最后 PP rank 是 hidden states，非最后
-   rank 是供下一 stage 使用的 `IntermediateTensors`；`compute_logits` 在
-   `vllm/model_executor/models/llama.py` 中单独调用 `LogitsProcessor`。模型 forward 不等于 sampling。
-5. 通用 `Attention` 类在 `vllm/model_executor/layers/attention/attention.py` 中声明自己的职责包括写 KV Cache、
-   执行 attention 和返回输出；具体 backend 由配置和能力选择。
-6. `Attention.forward` 接收扁平 token tensor，并 reshape 为
-   `[num_tokens,num_heads,head_size]` 后进入实现层。
-7. 当前的 `Sampler` 在 `vllm/v1/worker/gpu/sample/sampler.py`（MRV2）。`vllm/v1/sample/ops/topk_topp_sampler.py`
-   里是被它复用的 top-k/top-p 算子，不是另一个 `Sampler`；旧的 MRV1 `Sampler`（`v1/sample/sampler.py`）已不存在。
+图中的 attention backend 和 sampler 内部还有按硬件与请求参数切换的分支（例如 FlashInfer / XPU fused sampler）。本章只确认模块边界，具体的 kernel 调度和 `GPUModelRunner`（`vllm/v1/worker/gpu/model_runner.py`，设计文档 `docs/design/model_runner_v2.md` 称这套实现为 Model Runner V2）的完整执行循环留到第 06、07 章展开。
 
 ### 第一步：模型对象怎样组装
 
-`LlamaForCausalLM.__init__` 并不是把所有计算平铺在一个类中。它持有：
+`LlamaForCausalLM.__init__`（`vllm/model_executor/models/llama.py`）没有把所有计算塞进一个类，而是拆成三块：
 
 - `self.model`：`LlamaModel`，负责 embedding、decoder layers 和 final norm。
-- `self.lm_head`：把 hidden size 投影到 vocabulary；只在最后一个 PP rank 上存在
-  真正实现，其他 rank 使用 `PPMissingLayer`。
-- `self.logits_processor`：只在最后 PP rank 构造，负责应用 LM head、处理 TP gather、
-  vocabulary padding、scale 和 soft cap 等。
+- `self.lm_head`：`ParallelLMHead`，把 hidden size 投影到词表维度；只在最后一个 Pipeline Parallel（PP）rank 上构造真正实现，其他 rank 使用占位类 `PPMissingLayer`。
+- `self.logits_processor`：`LogitsProcessor`（`vllm/model_executor/layers/logits_processor.py`），只在最后 PP rank 构造，负责执行 LM head、TP gather、裁剪 vocabulary padding、可选 soft cap 与 scale。
 
-当 `tie_word_embeddings=True` 时，输出 head 可以与输入 embedding 共享权重。共享权重
-不代表输入输出语义相同：输入侧按 token ID 查一行，输出侧用整个权重矩阵对 hidden
-state 做投影，得到每个 token 的 score。
+当 `config.tie_word_embeddings` 为真时，`self.lm_head` 通过 `tie_weights` 与 `self.model.embed_tokens` 共享权重。共享权重不代表输入输出语义相同：输入侧按 token ID 查一行，输出侧用整个权重矩阵对 hidden state 做投影，得到词表中每个候选 token 的分数。
 
 ### 第二步：`LlamaModel.forward` 怎样穿过 layers
 
-在第一个 PP rank：
+在第一个 PP rank（单卡时它同时也是最后一个 rank）：
 
 ```text
 input_ids -> embed_input_ids -> hidden_states
 ```
 
-在中间或最后 PP rank：输入可能来自上一 stage 的 `IntermediateTensors`。随后只遍历
-当前 rank 拥有的 `[start_layer,end_layer)`。非最后 rank 把 hidden states 和 residual
-重新包装为 `IntermediateTensors`；最后 rank 执行 final RMSNorm 并返回 hidden states。
+在中间或最后 PP rank，输入来自上一 stage 传来的 `IntermediateTensors`。随后 `LlamaModel.forward` 遍历当前 rank 拥有的 `[start_layer, end_layer)` 区间内的每一层。非最后 rank 会把 `hidden_states` 与 `residual` 重新打包成 `IntermediateTensors` 交给下一 stage；最后 rank 执行最终的 `self.norm(hidden_states, residual)` 并返回 `hidden_states`。
 
-这说明教学图里的“所有 $L$ 层连续执行”是单设备视角。在 Pipeline Parallel 下，数学
-层次不变，但对象所有权和数据传输跨进程/设备分段。
+这说明教学图里的“$L$ 层连续跑完”是单设备视角。在 Pipeline Parallel 下，数学层次没有变，但层的归属和数据传递被拆到了不同进程和设备上。
 
 ### 第三步：`LlamaDecoderLayer.forward` 的 residual 为什么看起来特殊
 
@@ -1683,7 +1436,7 @@ x = x + attention(norm(x))
 x = x + mlp(norm(x))
 ```
 
-当前 vLLM Llama 实现传递 `(hidden_states,residual)`，让 RMSNorm 可以融合 residual add：
+而 `LlamaDecoderLayer.forward`（`vllm/model_executor/models/llama.py`）在层间传递一对 `(hidden_states, residual)`，把 residual 加法融合进下一次 RMSNorm 调用中：
 
 ```text
 input_layernorm(hidden_states, residual)
@@ -1692,86 +1445,79 @@ post_attention_layernorm(hidden_states, residual)
   -> mlp(...)
 ```
 
-阅读这种 fused 接口时不要只盯变量名。应追踪函数返回值中哪个代表规范化输入、哪个
-保留 residual，再确认下一次 fused norm 在哪里完成加法。否则容易误判源码“漏掉了
-residual connection”。
+第 0 层刚进入时 `residual` 为 `None`，会先记住原 `hidden_states` 作为 `residual`；从 `post_attention_layernorm` 开始，每次调用 norm 都会顺带把上一子层的输出加回 `residual`，再对相加结果做归一化。看这类 fused 接口时要追踪返回值里哪一项是归一化后的输入、哪一项是更新后的 `residual`，避免误以为源码漏掉了残差连接。
 
 ### 第四步：QKV、RoPE 与 Attention 的边界
 
-`LlamaAttention` 负责模型结构相关部分：
+阅读源码时，把“模型结构层”和“系统执行层”分开看会轻松很多：
 
-1. 根据 TP size 推导本 rank 的 query heads 和 KV heads。
-2. 用 `QKVParallelLinear` 一次生成打包的 QKV。
-3. 按 `q_size,kv_size,kv_size` split。
-4. 给 Q/K 应用模型配置对应的 RoPE。
-5. 调用通用 `Attention` 层。
-6. 用 row-parallel `o_proj` 投影回 hidden size。
+`LlamaAttention`（`vllm/model_executor/models/llama.py`）负责**模型结构相关**的部分：
 
-通用 `Attention` 负责执行系统相关部分：
+1. 根据 TP size 计算本 rank 的 `num_heads` 和 `num_kv_heads`。
+2. 用 `QKVParallelLinear` 一次算出合并的 QKV 张量。
+3. 按 `[self.q_size, self.kv_size, self.kv_size]` 切分出 `q, k, v`。
+4. 调用 `self.rotary_emb(positions, q, k)` 对 Q 和 K 应用 RoPE。
+5. 调用通用 `Attention` 层 `self.attn(q, k, v)`。
+6. 用行并行线性层 `self.o_proj` 投影回 hidden size。
 
-1. 根据 head size、dtype、KV dtype、sliding window、attention type 和平台能力选择
-   backend，或使用调用者显式传入的 backend。
-2. 构造 backend implementation，并注册到 compilation static forward context。
-3. 在 `forward` 中从 forward context 读取 Model Runner 预先设置的 attention metadata。
-4. 将 Q/K/V reshape 为 head 维度，写入/读取已经绑定的 KV cache，并执行实现层。
+通用 `Attention`（`vllm/model_executor/layers/attention/attention.py`）负责**推理系统相关**的部分：
 
-因此 `LlamaAttention` 与 `Attention` 不能合并理解：前者知道 Llama 的 head 配置和投影，
-后者知道 vLLM 的 backend、KV cache 和运行时 metadata 契约。
+1. 依据 `head_size`、`dtype`、`kv_cache_dtype`、`sliding_window`、`attn_type` 和平台能力调用 `get_attn_backend` 选择 backend（或采用显式指定的 backend）。
+2. 构造 backend 实现 `self.impl`，并把本层注册到 `compilation_config.static_forward_context`。
+3. 在 `Attention.forward` 中将扁平 Q/K/V reshape 为 head 维度，通过 `unified_kv_cache_update` / `unified_attention_with_output`（或对应 `torch.ops.vllm.*` custom op）读取 forward context 中的 attention metadata，写入并读取已绑定的 KV Cache，最后返回输出。
 
 ### 第五步：Hidden States 怎样成为 Logits
 
-`LlamaForCausalLM.compute_logits` 把工作交给 `LogitsProcessor`。后者的关键步骤是：
+`LlamaForCausalLM.compute_logits` 把工作交给 `LogitsProcessor`（`vllm/model_executor/layers/logits_processor.py`），主路径如下：
 
 ```text
 hidden_states
-  -> lm_head projection
-  -> gather vocabulary shards when TP > 1
-  -> remove vocabulary padding
-  -> optional soft cap
-  -> optional scale
+  -> _apply_head (lm_head 投影，可按配置使用指定 head_dtype)
+  -> _gather_logits (TP > 1 时汇聚词表分片)
+  -> 切片 [:org_vocab_size] 去掉词表 padding
+  -> 可选 soft_cap
+  -> 可选 scale
   -> logits
 ```
 
-当前实现还提供 `compute_logits_local`。MRV2 的 batch-sharded sampling 可以先在各 TP
-rank 计算 local vocabulary logits，再通过专门通信只为本 rank 负责的请求拼出完整
-词表。由此可见，“logits tensor 一定先在每个 rank 完整生成”不是可靠假设。
+在多卡 Tensor Parallel 且启用 batch-sharded sampling 时，各卡还可以先只算本地词表分片再按请求归属交换结果，以节省大词表汇聚开销（细节见第 09 章）。
 
-### 第六步：MRV2 怎样选择采样位置
+### 第六步：`GPUModelRunner` 怎样选择采样位置
 
-模型 forward 可能为一个 step 产生多个 token 的 hidden states，但并非每个位置都需要
-采样。MRV2 `GPUModelRunner.sample` 使用 `input_batch.logits_indices` 选择需要产生
-logits 的 hidden states：
+模型 `forward` 会为本 step 所有 token 算出 hidden states，但采样阶段只需要每个请求的尾部位置（以及 speculative decoding 下的待验证 draft 位置）。`GPUModelRunner.prepare_inputs`（`vllm/v1/worker/gpu/model_runner.py`）调用 `_combine_sampled_and_draft_tokens_kernel`（`vllm/v1/worker/gpu/input_batch.py`）统一计算 `logits_indices`；随后 `GPUModelRunner.sample` 按它抽出采样行并交给 `Sampler`：
 
 ```text
 hidden_states[input_batch.logits_indices]
-  -> model.compute_logits(...)
-  -> optional structured-output grammar mask
+  -> model_state.compute_sample_logits (默认调用 model.compute_logits)
+  -> 可选 structured-output grammar bitmask
   -> self.sampler(logits, input_batch)
   -> SamplerOutput
 ```
 
-普通未完成的 prefill chunk 不会在每个 chunk 末尾都向用户生成 token；prompt
-logprobs 又可能要求额外位置的 logits。`logits_indices` 正是“模型计算了哪些 hidden
-states”和“哪些位置需要进入 sampling”的显式桥梁。
+初学者最容易在这里产生两个误解，核对源码后要专门区分开：
 
-在 `sample_tokens` 中，最后 PP rank 执行上述 sampling，并把 sampled tokens 广播给
-其他 PP ranks；非最后 rank 没有最终 hidden states，因此不能独立完成 LM head 和
-sampling。这是模型数学与分布式所有权结合的一个具体例子。
+1. **未完成的 prefill chunk 并不是靠 `logits_indices` 跳过的。** `_combine_sampled_and_draft_tokens_kernel` 会为 batch 中每个请求统一保留尾部索引，即便该请求还处于 chunked prefill 中间；真正屏蔽未完成 chunk 发生在 `Sampler.__call__` 内部——`_get_num_sampled_and_rejected_kernel`（`vllm/v1/worker/gpu/input_batch.py`）检测到 `seq_len < prefill_len` 时将 `num_sampled` 置为 `0`，因此不会产出输出 token。
+2. **`prompt_logprobs` 并不走 `logits_indices`。** 当请求需要 `prompt_logprobs` 或 `prompt_token_id_logprobs` 时，它是在 `GPUModelRunner.sample_tokens` 完成 `self.sample(...)` **之后**另行计算的：由 `PromptLogprobsWorker.compute_prompt_logprobs()` 和 `compute_prompt_token_id_logprobs()`（`vllm/v1/worker/gpu/sample/prompt_logprob.py`）按块切分 `hidden_states` 并调用 `self.model.compute_logits`，避免为整段长 prompt 一次性物化巨大的 logits 张量。
+
+在 `GPUModelRunner.sample_tokens` 中，只有最后一个 PP rank 拥有最终 hidden states，因此由它执行 `self.sample(...)` 并通过 `self.pp_handler.broadcast(...)` 把采样结果广播给其他 PP rank；非最后 rank 只需接收广播并更新本地状态。
+
+[源码] `vllm/v1/worker/gpu/model_runner.py` - `GPUModelRunner.prepare_inputs`、`sample`、`sample_tokens`
+
+[源码] `vllm/v1/worker/gpu/input_batch.py` - `_combine_sampled_and_draft_tokens_kernel`、`_get_num_sampled_and_rejected_kernel`
+
+[源码] `vllm/v1/worker/gpu/sample/prompt_logprob.py` - `PromptLogprobsWorker.compute_prompt_logprobs`、`compute_prompt_token_id_logprobs`
 
 ### 第七步：`SamplingParams` 在进入 Sampler 前做什么
 
-固定 revision 下，`SamplingParams.__post_init__` 和 `_verify_args` 会规范化并校验参数：
+请求参数不会直接扔给 GPU kernel，而是经过**两道校验门**：
 
-- 极小但非零的 temperature 会被提高到内部最小值，以降低 NaN/Inf 风险。
-- temperature 必须有限、非负，并且当前校验范围为 `[0,2]`。
-- `top_p` 必须在 `(0,1]`。
-- `top_k=0` 或 `-1` 表示禁用，其他值至少为 1。
-- `min_p` 必须在 `[0,1]`。
-- temperature 小于 greedy epsilon 时，会把 top-p、top-k、min-p 重置为禁用状态，
-  再检查 greedy 条件，例如 `n` 必须为 1。
-- stop strings 需要 detokenization；空 stop string 会被拒绝。
+1. **对象构造期（不依赖引擎配置与 prompt 长度）：** `SamplingParams.__post_init__` 与 `_verify_args`（`vllm/sampling_params.py`）完成基础规范化与范围检查：
+   - 落在 $(0, 0.01)$ 的极小正温度会被警告并抬升到 `_MAX_TEMP`（`0.01`；常量名是历史遗留，实际用作正温度下界 `max(self.temperature, _MAX_TEMP)`），避免后续除法造成数值溢出。
+   - `temperature` 必须有限且位于 `[0, 2]`；`top_p` 在 `(0, 1]`；`top_k` 为 `0`/`-1`（禁用）或正整数；`min_p` 在 `[0, 1]`；`presence_penalty` / `frequency_penalty` 在 `[-2, 2]`；`repetition_penalty` 必须有限且大于 0。
+   - 当 `temperature < _SAMPLING_EPS`（`1e-5`）时，重置 `top_p=1.0`、`top_k=0`、`min_p=0.0`，并执行 `_verify_greedy_sampling`（例如 greedy 下要求 `n == 1`）。
+   - `stop` 字符串不能为空，且需要开启 `detokenize=True`。
 
-上面这些步骤在 `SamplingParams.__post_init__` 里的先后顺序（`vllm/sampling_params.py:563-636`）决定了结果，尤其是 temperature：
+下面这张图把 `__post_init__` 里的先后顺序画出来——顺序决定了“到底哪些 temperature 会走到 greedy”：
 
 ```mermaid
 flowchart TD
@@ -1789,253 +1535,202 @@ flowchart TD
     GREEDY -- no --> DONE["valid SamplingParams"]
 ```
 
-> **读图方法：** 这张图只回答一个问题：一个 temperature 值在 `__post_init__` 里会经过哪几道门。先沿最左的主路径从上到下读：先“抬高”过小的正 temperature，再整理字段，再统一校验，最后才判断是否 greedy；
-> 菱形是分支，指向 `raise` 的两条边是拒绝请求的出口。注意顺序带来的一个结论：因为 $0<\tau<10^{-2}$ 已在第一道门被抬到 $10^{-2}$，而 greedy 的门槛是 $10^{-5}$，所以实际走到 greedy 分支的只有 temperature 恰好为 0 的请求。
-> 图中只画 `SamplingParams` 自己的构造期检查；`InputProcessor._validate_params` 之后调用的 `params.verify` 属于下一段说明的准入校验，不在图内。
+> **读图方法：** 从顶部顺着主线向下读四道关卡：先抬高过小的正温度，再整理字段，再调用 `_verify_args` 做范围校验，最后才判断是否进入 greedy 分支；指向 `raise VLLMValidationError` 的两条分支是拒绝请求的出口。特别留意先后顺序：因为 $0<\tau<10^{-2}$ 在第一道门就被抬到了 $10^{-2}$，而 greedy 门槛是 $10^{-5}$，所以实际进入 greedy 的只有 `temperature == 0` 的请求。
 
-这些是基础参数契约，不等于所有校验都由 `SamplingParams` 独立完成。
-`InputProcessor._validate_params`（`vllm/v1/engine/input_processor.py:130`）先调用 `params.verify`，再调用
-custom logits processor 的参数校验器（`:165`；校验器由 `_build_logits_processors_params_validator`，`:92`，
-从 `vllm/v1/worker/gpu/sample/logits_processor` 的 loader 构造）；因此仅构造 `SamplingParams` 成功，不能证明请求
-能通过当前 Runner 的准入校验。`prompt_logprob_token_ids` 也在此检查与
-`kv_sharing_fast_prefill` 的不兼容（`:156`）。Sampler 内部仍有防御性处理，但不能把所有
-非法参数都留给 GPU kernel 才发现。
+2. **引擎准入期（结合引擎配置与实际 prompt 长度）：** 构造 `SamplingParams` 成功，不代表该请求一定能在当前引擎配置下运行。`InputProcessor._validate_params`（`vllm/v1/engine/input_processor.py`）会结合模型、speculative、structured output 等配置继续调用 `params.verify(...)`，并校验自定义 logits processor 与各项引擎开关的兼容性。随后 `InputProcessor.process_inputs` 拿到分词后的实际 `prompt_len`，为该请求克隆私有参数副本，并完成依赖长度的检查与默认值回填（例如缺省 `max_tokens` 按 `max_model_len - prompt_len` 补齐）。
 
-v0.32.0 的 `prompt_logprob_token_ids` 是逐 causal prompt row 的二维整数数组或嵌套列表，
-不是一份对所有位置复用的 token ID 列表。行数必须为
-`max(prompt_len - 1 - prompt_logprob_start, 0)`，第 i 行对应预测后一个 prompt token；
-填充值 -1 的得分为负无穷。`InputProcessor.process_inputs` 在知道实际 prompt 长度后检查行数。
-另外 `watermarking=None` 表示采用默认请求意图，最终是否应用由配置与请求兼容性解析为布尔值，
-不是每个请求都必定加水印。
+[源码] `vllm/sampling_params.py` - `SamplingParams.__post_init__`、`_verify_args`、`_verify_greedy_sampling`
 
-[源码] `vllm/sampling_params.py` - `SamplingParams.prompt_logprob_token_ids`、`watermarking`
-
-[源码] `vllm/v1/engine/input_processor.py` - `resolve_watermarking`、`apply_watermarking`、`process_inputs`
-
-[源码] `vllm/v1/engine/input_processor.py` -
-`InputProcessor._build_logits_processors_params_validator`、`_validate_params`
+[源码] `vllm/v1/engine/input_processor.py` - `InputProcessor._validate_params`、`process_inputs`
 
 ### 源码证据矩阵
 
-> **本节先看：** 下面先用表格整理“源码证据矩阵”。先横向比较每一列解决的问题和适用边界，再把具体名称映射到源码。
+> **本节先看：** 下表把本章涉及的核心生产代码与对应的上游单元测试配对，方便你边看实现边用测试反证自己的理解。
 
 | 结论 | 生产源码 | 相关上游测试 |
 |---|---|---|
-| RoPE 修改 Query/Key | `vllm/model_executor/models/llama.py::LlamaAttention.forward`、`rotary_embedding/` | `tests/kernels/core/test_rotary_embedding.py` |
-| SamplingParams 校验 greedy、top-k/top-p | `vllm/sampling_params.py` | `tests/test_sampling_params.py`、`tests/benchmarks/test_sampling_params.py` |
-| MRV2 penalty / bad words / allowed IDs | `vllm/v1/worker/gpu/sample/penalties.py`、`bad_words.py`、`logit_bias.py` | `tests/v1/sample/test_sampling_params_e2e.py::test_penalties`（只验证带这些参数能跑通，不比对数值）、`test_bad_words`、`test_allowed_token_ids`；MRV1 的 `test_sampler.py` 已随 #63373 删除 |
-| top-k/top-p 参考实现与 kernel 等价 | `vllm/v1/sample/ops/topk_topp_sampler.py` | `tests/v1/sample/test_topk_topp_sampler.py` |
-| Attention backend 由条件选择 | `vllm/v1/attention/selector.py` | `tests/v1/attention/test_attention_backends_selection.py` |
+| RoPE 修改 Query/Key | `vllm/model_executor/models/llama.py::LlamaAttention.forward`、`vllm/model_executor/layers/rotary_embedding/` | `tests/kernels/core/test_rotary_embedding.py` |
+| `SamplingParams` 校验与请求准入 | `vllm/sampling_params.py`、`vllm/v1/engine/input_processor.py` | `tests/test_sampling_params.py`、`tests/samplers/test_non_finite_params.py` |
+| GPU Sampler（Gumbel / penalty / bad words / bias） | `vllm/v1/worker/gpu/sample/sampler.py`、`gumbel.py`、`penalties.py`、`bad_words.py`、`logit_bias.py` | `tests/v1/worker/test_gpu_gumbel_sample.py`、`tests/v1/worker/test_gpu_bad_words.py`、`tests/v1/worker/test_gpu_logit_bias.py`、`tests/v1/sample/test_sampling_params_e2e.py` |
+| top-k/top-p 参考实现与 Triton kernel 等价 | `vllm/v1/sample/ops/topk_topp_sampler.py`、`vllm/v1/sample/ops/topk_topp_triton.py` | `tests/v1/sample/test_topk_topp_sampler.py` |
+| Attention backend 按条件选择 | `vllm/v1/attention/selector.py` | `tests/v1/attention/test_backend_per_kind.py`、`tests/v1/attention/test_cuda_backend_probe_errors.py` |
 
-测试不是设计文档，但它能揭示维护者认为必须保持的行为。阅读生产函数后，应主动找
-参数化测试、reference implementation 和 backend equivalence 测试反证自己的理解。
+测试不是设计文档，但它能揭示维护者认为必须保持的不变量。读完生产函数后，建议顺手翻一下对应的参数化测试和等价性测试。
 
 ## 并发、进程与设备边界
 
-本章的数学计算最终发生在 Worker 所管理的 accelerator 上，但以下工作不属于
-Transformer 层本身：
+本章的数学计算最终发生在 Worker 管理的加速器（如 GPU）上，但以下工作并不属于 Transformer 层本身：
 
-- Tokenization 和多数请求校验通常在 frontend CPU 路径。
+- Tokenization 和多数请求准入校验通常在前端 CPU 路径完成。
 - Scheduler 决定本 step 哪些请求获得多少 token budget。
-- Model Runner 把不同请求打包为 GPU 输入并构造 attention metadata。
-- Attention backend 根据 metadata 和 block table 访问 KV Cache。
-- Sampler 通常在 GPU 执行主要数值处理，再把必要结果交回输出侧。
-- Detokenization、streaming 和 stop string 处理属于输出处理路径。
+- Model Runner 把不同请求打包成扁平 GPU 输入，并构造 attention metadata。
+- Attention backend 根据 metadata 和 block table 读写 KV Cache。
+- Sampler 在 GPU 上完成主要的 logits 处理与采样，再把结果传回输出侧。
+- Detokenization、streaming 和 stop string 判定属于输出处理路径。
 
-因此“模型一次 forward”与“用户收到一个 token”之间还有调度、数据准备、GPU 同步、
-采样、IPC 和输出处理。后续章节会逐层展开这些边界。
+因此“模型一次 forward”与“用户收到一个 token”之间隔着调度、数据准备、GPU 同步、采样、IPC 和输出处理。后续章节会逐层展开这些边界。
 
 ## 设计取舍
 
-> **本节先看：** 下面不只说明代码怎样写，还解释为什么采用这种边界。比较每个方案时，同时考虑正确性、复杂度、显存和性能。
+> **本节先看：** 下面不只说明代码怎样写，还解释为什么这样划分边界。
 
 ### 为什么缓存 K/V，而不缓存所有结果
 
-历史 token 的 K/V 会被未来每个 Query 重复使用，缓存收益明确。完整 hidden states
-虽然也可能被某些功能使用，但普通下一 token attention 的直接依赖是每层 K/V；全部
-缓存会进一步放大显存占用，且不能消除新 token 穿过所有 layers 的计算。
+历史 token 的 K/V 会被未来每个 Query 重复读取，缓存收益直接且稳定。虽然某些特性也会读取中间 hidden states，但普通自回归 attention 的直接依赖是每层 K/V；额外缓存全部 hidden states 会显著增加显存压力，而且无法省掉新 token 穿过各层的计算。
 
 ### 为什么不把所有请求 padding 到同一长度
 
-规则 `[B,S,D]` tensor 容易理解，但在线服务的请求长度差异大。大量 padding 会让 GPU
-为不存在的 token 做工作。vLLM 使用 token packing、metadata 和分页 KV，把“规则
-矩形”转化为“紧凑 token + 显式边界”，代价是实现复杂度提高。
+规则的 `[B,S,D]` 很好理解，但线上请求的 prompt 长度差异巨大，大量 padding 会让 GPU 白算无效位置。vLLM 用“扁平打包 `[T,D]` + metadata + 分页 KV”换取更高的显存和算力利用率，代价是实现复杂度上升。
 
 ### 为什么 sampling 不塞进模型类
 
-同一个模型 logits 可以用于 greedy、随机采样、logprobs、打分或受约束生成。把采样
-作为独立阶段能让请求拥有不同参数，也便于在 Model Runner 中批量处理和优化。
+同一份模型 logits 可能用于 greedy、随机采样、返回 logprobs、打分或受语法约束的生成。把 sampling 独立成 Model Runner 里的专用阶段，既方便同一 batch 中不同请求各自带不同参数，也便于集中做 Triton / FlashInfer 融合优化。
 
 ## 异常路径与边界条件
 
-> **本节先看：** 下面先给出“异常路径与边界条件”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+> **本节先看：** 真正写代码或排错时，问题往往出在边界输入上；下面先列出本章涉及的关键防线。
 
-- 空 prompt 通常需要 BOS 或其他输入策略，不能假设模型可以对零 token 直接采样。
-- `temperature < 0`、非法 `top_p`、越界 token ID 应在进入 kernel 前被拒绝。
-- `temperature=0` 走 greedy 语义，不能直接执行除以 0。
-- FP16/BF16 logits 常转为 FP32 再处理，以降低采样数值问题；MRV2 里这一步发生在两处：
-  `Sampler.apply_sampling_params` 在需要 logits 处理时先拷成 FP32 tensor（`sampler.py:239`），temperature、
-  Gumbel 与 logprob kernel 内部也用 `logits.to(tl.float32)`（`gumbel.py:43`、`:333`，`logprob.py:43`）。
-- EOS、stop token、stop string 和最大生成长度是不同停止条件，部分发生在 token
-  侧，部分需要 detokenize 后判断。
-- KV Cache 中的 position、token 前缀或模型身份不匹配会破坏正确性，缓存不是任意
-  可拼接的字节数组。
-- Prompt logprobs、speculative decoding、structured output 会改变需要计算或保留的
-  logits，不能把“只取最后位置”推广到所有请求。
+- 空 decoder prompt 会在 `InputProcessor._validate_prompt_len` 被拒绝，不能假设模型可以对零 token 直接采样。
+- `temperature < 0`、非有限浮点（NaN/Inf）、非法 `top_p` 或越界 token ID 应在进入 GPU kernel 前被拦截。
+- `temperature=0` 走 greedy 语义，绝不能直接除以 0。
+- FP16/BF16 logits 在采样前常提升为 FP32 以降低数值误差：GPU `Sampler.apply_sampling_params` 在需要修改 logits 时先拷贝到 `torch.float32`，而 `_temperature_kernel`、`_gumbel_sample_kernel`（`vllm/v1/worker/gpu/sample/gumbel.py`）以及 `_topk_log_softmax_kernel`（`vllm/v1/worker/gpu/sample/logprob.py`）在 kernel 内部也会显式转成 `tl.float32` 计算。
+- EOS、stop token、stop string 和 `max_tokens` 是不同层面的停止条件，部分在 token ID 侧判断，部分需要 detokenize 后才能判断。
+- KV Cache 绑定特定模型权重、位置与前缀，不能当作普通字节流随意拼接或跨模型复用。
+- Speculative decoding 会在 `logits_indices` 中追加待验证的 draft 位置，structured output 会就地用 grammar bitmask 改写 logits；未完成的 prefill chunk 虽在 `logits_indices` 中占有一个尾部索引，但采样后会被置为 `num_sampled = 0` 丢弃；而 `prompt_logprobs` 并不经过 `logits_indices`，是在采样之后由 `PromptLogprobsWorker` 对 `hidden_states` 分块另算 logits。
 
 ## 最小验证实验
 
-> **本节先看：** 先用最小实验验证机制和边界，再扩大模型与负载。功能正确、调用链可见和性能更好是三种不同结论。
+> **本节先看：** 下面把本章“已经跑过的教学验证”和“需要 GPU 才能跑的实机验证”分开列清。
 
 | 验证项 | 方法 | 当前状态 | 能证明什么 |
 |---|---|---|---|
-| 教学模型 cached/full 等价 | Python 标准库 + 4 个单元测试 | 已运行 | KV 复用不改变教学模型结果 |
-| Attention/temperature 数值 | 固定向量与 logits + 2 个单元测试 | 已运行 | 正文表格、公式和插图数值一致 |
+| 教学模型 cached/full 等价 | Python 标准库 + 4 个单元测试 | 已运行 | KV 复用不改变教学模型计算结果 |
+| Attention / temperature 数值 | 固定向量与 logits + 2 个单元测试 | 已运行 | 正文表格、公式和插图数值一致 |
 | vLLM 静态调用链 | 固定 commit 的路径、符号和上游测试 | 已完成 | 当前 revision 存在所述职责边界 |
 | 真实预训练模型输出 | `examples/basic/offline_inference/basic.py` | 未运行 | tokenizer、模型权重和生成闭环 |
-| GPU runtime trace | NVIDIA GPU + vLLM 可运行环境 | 未运行 | 当前配置实际选择的 runner/backend/kernel |
+| GPU runtime trace | NVIDIA GPU + vLLM 可运行环境 | 未运行 | 当前配置实际选择的 backend 与 kernel |
 
-完整的已运行命令和环境记录见
-[第 01 章最小推理实验记录](../../experiments/ch01-minimal-inference.md)。
+已运行的教学脚本命令、环境与输出见 [第 01 章最小推理实验记录](../../experiments/ch01-minimal-inference.md)。
 
 ### 真实 vLLM 验证清单
 
-在具备 NVIDIA GPU、PyTorch 和已编译 vLLM 的环境中，使用上游自带最小示例：
+在具备 NVIDIA GPU、PyTorch 和已编译 vLLM 的环境中，可以运行上游自带的最小离线示例来观察真实调用栈：
 
 ```bash
 cd /path/to/vllm
 VLLM_LOGGING_LEVEL=DEBUG python3 examples/basic/offline_inference/basic.py
 ```
 
-运行时至少记录：
+运行时建议至少记录以下 6 项：
 
-1. 模型和 tokenizer 名称、revision、dtype。
-2. `VLLM_USE_V2_MODEL_RUNNER` 是否被设置：它已不再是开关，值为 `1` 只打 warning，其他值会在
-   `Platform.validate_environ`（`vllm/platforms/interface.py:1514-1524`）里直接 `ValueError`；这里应记录“未设置”。
-3. 实际 attention backend。
-4. prompt token IDs、prompt length、输出 token IDs。
-5. 首次 prefill 与后续 decode 的 scheduled token 数。
-6. CUDA Graph 是否启用；为了阅读 eager 调用栈，可另做 `enforce_eager` 对照。
-7. 一个 greedy 请求与一个随机采样请求，确认参数语义和复现条件。
+1. 模型与 tokenizer 名称、revision 和 dtype。
+2. 实际选中的 attention backend。
+3. prompt token IDs、prompt 长度与输出 token IDs。
+4. 首次 prefill 与后续 decode 各 step 的 scheduled token 数。
+5. CUDA Graph 是否启用（如需观察清晰的 Python 调用栈，可另设 `enforce_eager=True` 对照）。
+6. 分别跑一次 greedy（`temperature=0`）和一次随机采样请求，确认参数语义与输出差异。
 
-该实验没有在当前机器执行，因此本章没有填写虚构日志或性能数字。
+当前环境无可用 GPU，因此上述实机实验尚未执行，本章也没有填写虚构的运行日志或性能数据。
 
 ## 阅读与调试指南
 
-> **本节先看：** 调试时先确定请求停在哪一层，再选择日志、断点或 profile。不要从最底层 kernel 开始漫无目的地搜索。
+> **本节先看：** 排错时先定位现象属于哪一层，不要一上来就钻进最底层 kernel。
 
 | 看到的现象 | 先检查什么 | 不要先下什么结论 |
 |---|---|---|
-| 输出 token 不同 | temperature、seed、top-k/top-p、模型 revision | 模型 forward 一定错误 |
-| logits shape 不像 `[B,S,vocab_size]` | `logits_indices`、packed token 数、TP local/global logits | sequence 维度丢失 |
+| 相同 prompt 输出不同 | `temperature`、`seed`、`top_k`/`top_p`、模型 revision | 模型 forward 一定有 bug |
+| logits shape 不像 `[B,S,vocab_size]` | `logits_indices`（各请求尾部及 spec decode 行）、扁平 token 数、TP 词表汇聚 | sequence 维度丢失 |
 | 源码没看到显式 causal mask | backend metadata、kernel 的 causal 参数 | 模型允许读取未来 |
-| decoder layer 没看到 `x + f(x)` | fused RMSNorm 的 residual 输入输出 | residual connection 被删掉 |
-| KV cache tensor 不连续 | block table 和 slot mapping | attention 无法读取完整历史 |
-| prefill chunk 没输出 token | 是否仍有 prompt token 未计算 | sampler 丢失输出 |
-| temperature 很小却不是原值 | `SamplingParams.__post_init__` 的最小温度规范化 | 浮点计算随机改变参数 |
-| TP rank 没拿到完整 logits | `compute_logits_local`、gather、batch-sharded sampling | LM head 只覆盖部分词表 |
+| decoder layer 没看到 `x + f(x)` | fused RMSNorm 的 `(hidden_states, residual)` 输入输出 | residual connection 被删掉 |
+| KV Cache tensor 在内存中不连续 | block table 和 slot mapping | attention 读不到完整历史 |
+| prefill chunk 没产出 token | 是否 `seq_len < prefill_len`（采样后被置为 `num_sampled = 0`） | sampler 丢失输出 |
+| 极小的正 temperature 没按原值生效 | `SamplingParams.__post_init__` 按下界 `_MAX_TEMP`（`0.01`）抬升的逻辑 | 浮点误差随机改动参数 |
+| TP 多卡只看到部分词表 logits | `LogitsProcessor` 的 TP gather 与 batch-sharded sampling（第 09 章） | LM head 漏算了词表 |
 
 ## 常见误解
 
-> **本节先看：** 下面集中修正最容易由名称或旧版本经验造成的误解。先判断自己原来的理解，再用后面的源码事实校正。
+> **本节先看：** 下面集中纠正初学者最容易踩的几个认知坑。
 
-- **误解：Token 就是一个单词。** 实际切分由 tokenizer 决定。
-- **误解：Logits 已经是概率。** 它们是未归一化分数。
-- **误解：Prefill 是训练。** Prefill 没有反向传播，仍是推理。
-- **误解：有 KV Cache 后 decode 是 O(1)。** 新 Query 仍需读取并关注历史 KV。
-- **误解：KV Cache 保存完整 hidden states。** 普通 attention cache 保存各层 K/V。
-- **误解：模型 forward 会直接返回字符串。** forward 返回 tensor，采样和
-  detokenization 在其他组件完成。
-- **误解：源码没有 `[B,S,D]` 就没有 batch/sequence。** vLLM 常用 `[T,D]` 加元数据
-  表达 ragged batch。
-- **误解：Sampling 是 Transformer 的固定组成。** 它是模型 logits 之后的策略层。
+- **误解：Token 就是一个单词。** 实际切分方式由 tokenizer 决定，空格、标点和字词片段都可能成为独立 token。
+- **误解：Logits 已经是概率。** Logits 是未归一化的实数分数，经过 softmax 才得到概率分布。
+- **误解：Prefill 是训练。** Prefill 没有反向传播和权重更新，只是并行处理 prompt 的推理前向。
+- **误解：有了 KV Cache，decode 就是 $O(1)$。** 缓存省掉了历史 token 的投影和多层前向，但新 Query 仍要读取并匹配全部历史 KV，工作量仍随上下文长度增长。
+- **误解：KV Cache 保存完整 hidden states。** 标准 attention 缓存的是各层的 Key 和 Value，不是每层输出的 hidden states。
+- **误解：模型 forward 直接返回文本。** 模型 forward 返回的是 hidden states 张量，投影 logits、采样和 detokenize 分别由后续组件完成。
+- **误解：每次随机采样都要先算完整词表的 softmax 概率表。** GPU Sampler 可以通过 Gumbel-max 或 FlashInfer/XPU fused sampler 在不物化整张概率表的情况下得到等价的采样结果。
+- **误解：源码里没有 `[B,S,D]` 就没有 batch 和 sequence。** vLLM 用扁平 `[T,D]` 配合 metadata 描述变长 batch。
 
 ## 本章小结
 
-Decoder-only 推理是一个循环：token IDs 经 embedding 和多层 Transformer 变成 hidden
-states，LM head 产生词表 logits，sampler 选择下一个 token，再把它追加到上下文。
+Decoder-only 推理是一个自回归循环：token ID 经 embedding 和多层 Transformer 变成 hidden states，LM head 投影出词表 logits，Sampler 按请求参数选出下一个 token，再把它追加回上下文继续下一轮。
 
-Prefill 并行处理 prompt 并建立 KV Cache；decode 每轮处理新 token，复用历史 K/V。
-KV Cache 避免重复计算，但显存随层数、KV heads、head size 和缓存 token 数增长。
-vLLM 的核心任务，是在多个不同长度请求之间高效安排这些 token 计算和 KV 存储。
+Prefill 并行处理 prompt 并建立 KV Cache；decode 每轮为新 token 计算 Q/K/V，同时复用历史缓存。KV Cache 消除了大量重复计算，但显存占用随层数、KV head 数、head 宽度、元素字节数和并发总 token 数线性增长。vLLM 后续章节的核心，正是在多个变长请求之间高效调度这些 token 计算与分页 KV 存储。
 
 ## 自检问题
 
-> **本节先看：** 建议先不看答案，用自己的话回答下面的问题。能够解释原因、画出数据流并指出源码位置，才算真正理解。
+> **本节先看：** 建议先合上正文，用自己的话回答下面 5 个问题；能讲清因果并画出数据流，才算真正吃透本章。
 
-1. 为什么 prefill 能一次处理多个位置，却没有违反 causal 约束？
-2. 一个模型从 32 个 KV heads 改为 8 个 KV heads，在其他条件不变时，每 token KV
-   Cache 理论容量怎样变化？为什么 Query heads 不一定同步减少？
-3. 为什么有 KV Cache 后，新 token 仍需要经过所有 decoder layers？
-4. 在 vLLM 中看到 hidden state 形状 `[T,D]` 时，如何找到每个请求的 sequence 边界？
+1. 为什么 prefill 能一次并行处理多个位置，却没有违反 causal 约束？
+2. 一个模型从 32 个 KV heads 改为 8 个 KV heads，其他条件不变时，每 token KV Cache 理论容量怎样变化？为什么 Query heads 可以保持 32 不变？
+3. 为什么有了 KV Cache 后，新生成的 token 仍需要经过所有 decoder layers？
+4. 在 vLLM 中看到 hidden state 形状 `[T,D]` 时，靠哪些信息才能还原每个请求的 sequence 边界？
 5. 为什么 `temperature=0` 应走 greedy 分支，而不是直接套用 $z_i/\tau$？
 
 ## 源码追踪题
 
-> **本节先看：** 这些题目要求把概念重新落到代码。先从给出的入口搜索定义和调用点，再记录对象、状态与边界，不要只找到同名符号。
+> **本节先看：** 如果你已经把概念看懂，可以照着这 5 个任务打开 `../vllm` 动手追一遍真实代码。
 
-1. 从 `LlamaForCausalLM.forward` 追踪到一次 `Attention.forward`，记录每一跳输入输出。
-2. 在 `LlamaAttention.forward` 中标注 Q/K/V split 后的本 rank 维度来源。
-3. 找到 `Attention` 选择 backend 的位置，列出影响选择的至少四个条件。
-4. 对比 MRV2 `Sampler.apply_sampling_params` 中 bias、penalty、bad words 与 temperature、min-p、top-k/top-p 的先后顺序，
-   说明为什么 top-k/top-p 要延后到 `_sample_random` 里执行。
-5. 从 MRV2 `GPUModelRunner.sample_tokens` 追踪到 `model.compute_logits` 和 sampler，
-   说明为什么模型类没有 `sample()` 主入口。
+1. 从 `LlamaForCausalLM.forward` 追踪到一次 `Attention.forward`，记录每一跳的输入和输出。
+2. 在 `LlamaAttention.__init__` 和 `LlamaAttention.forward` 中标注 Q/K/V split 后的本 rank 维度来源。
+3. 找到 `Attention.__init__` 调用 `get_attn_backend` 的位置，列出影响 backend 选择的至少四个条件。
+4. 对照 `Sampler.apply_sampling_params` 中 bias、penalty、bad words 与 temperature、min-p、top-k/top-p 的先后顺序，说明为什么 `sample()` 要把 top-k/top-p 延后到 `_sample_random` 执行。
+5. 从 `GPUModelRunner.sample_tokens` 追踪到 `model.compute_logits` 和 `self.sampler`，说明为什么模型类本身没有 `sample()` 入口。
 
 ## 自检题参考答案
 
 <details>
 <summary>1. 为什么 prefill 并行处理多个位置仍然保持 causal？</summary>
 
-并行描述的是 GPU 同时计算多个 Query；可见性由 causal mask 或等价的 backend 边界
-保证。位置 `i` 的 Query 只聚合 `0..i` 的 K/V，未来位置即使同时存在于 tensor 中，
-其 score 也被屏蔽。
+并行说的是 GPU 同时计算多个位置的 Query；可见性则由 causal mask 或 backend 等价的因果边界约束保证。位置 `i` 的 Query 只会聚合 `0..i` 的 K/V，未来位置即使在同一个张量里，其打分也会被屏蔽。
 </details>
 
 <details>
 <summary>2. 从 32 个 KV heads 改为 8 个，KV 容量怎样变化？</summary>
 
-在层数、head size、dtype 和 token 数不变，且 Key/Value 形状相同的简化条件下，容量
-与 KV head 数成正比（$M_{\mathrm{tok}}=2LH_{\mathrm{kv}}d_h\,b_{\mathrm{elem}}$ 里只有 $H_{\mathrm{kv}}$ 变了），因此降为原来的 $8/32=1/4$。Query heads 可以继续保持 32，
-由每组多个 Query heads 共享一个 KV head，这就是 GQA。
+在层数、head 宽度、dtype 和 token 数不变且 K/V 形状相同的条件下，每 token 容量 $M_{\mathrm{tok}}=2LH_{\mathrm{kv}}d_h\,b_{\mathrm{elem}}$ 与 $H_{\mathrm{kv}}$ 成正比，因此降为原来的 $8/32=1/4$。Query heads 仍可保持 32，让每 4 个 Query head 共享 1 个 KV head，这就是 GQA。
 </details>
 
 <details>
 <summary>3. 为什么有 KV Cache 后，新 token 仍要经过所有 decoder layers？</summary>
 
-缓存只保存历史 token 在每层的 K/V。新 token 在第 0 层的输出会成为第 1 层输入，
-因此仍需逐层计算新的 Q/K/V、attention、MLP 和 residual；只是每层不再重算历史 token
-的投影和 hidden states。
+KV Cache 只保存历史 token 在每层的 K/V。新 token 在第 0 层算出的输出是第 1 层的输入，因此必须逐层计算自己的 Q/K/V、attention、MLP 和 residual；缓存省去的是重复计算历史 token 的各层结果。
 </details>
 
 <details>
 <summary>4. `[T,D]` 中怎样恢复请求边界？</summary>
 
-依赖 Model Runner 构造的元数据，例如每请求 scheduled token 数、query start locations、
-sequence lengths、request ordering，以及用于 KV 寻址的 block tables 和 slot mappings。
-不能只看 tensor 本身。
+依靠 Model Runner 构造的元数据，包括每个请求本步调度的 token 数、`query_start_loc`、`seq_lens`，以及用于 KV 寻址的 `block_tables` 和 `slot_mapping`。仅凭扁平张量本身无法恢复边界。
 </details>
 
 <details>
-<summary>5. 为什么 temperature=0 不能直接计算 logits/T？</summary>
+<summary>5. 为什么 `temperature=0` 不能直接计算 `logits / temperature`？</summary>
 
-除以 0 没有定义，会产生 Inf/NaN。temperature=0 的 API 语义是 greedy，因此参数校验
-会禁用随机采样过滤并让 sampler 走 argmax 路径。
+除以 0 在数学和浮点运算中都没有定义，会产生 Inf/NaN。`temperature=0` 的语义是 greedy（选最大 logit），因此 `SamplingParams` 会重置随机过滤参数，GPU Sampler 的 temperature kernel 直接跳过除法，并在 `gumbel_noised_argmax` 中不加噪声、退化为普通 argmax。
 </details>
 
 ## 未解决问题
 
-这些问题在后续章节回答：
+这些问题留到后续章节逐一回答：
 
-- 不同长度请求如何组成一个没有大量 padding 的 step？见第 04 章。
+- 不同长度的请求如何拼成一个无需大量 padding 的 step？见第 04 章。
 - KV Cache 怎样分页、共享、释放和淘汰？见第 05 章。
-- `[T,D]` token 怎样通过 block table 找到非连续 KV？见第 06 章。
-- MRV2 如何准备 tensor、执行 forward 和 sampling？见第 07 章。
+- `[T,D]` 中的 token 怎样通过 block table 找到非连续 KV？见第 06 章。
+- GPU Model Runner 如何准备张量、执行 forward 和 sampling？见第 07 章。
 - CUDA Graph 为什么要求稳定地址和 shape？见第 08 章。
 
 ## 源码与资料索引
 
-> **本节先看：** 下面按主题整理本章使用的证据入口。需要复核结论时，优先按路径和符号定位，不依赖可能漂移的行号。
+> **本节先看：** 需要回查源码或测试时，优先按下面的完整路径和符号名定位。
 
 - `vllm/model_executor/models/llama.py`
   - `LlamaMLP`
@@ -2043,29 +1738,38 @@ sequence lengths、request ordering，以及用于 KV 寻址的 block tables 和
   - `LlamaDecoderLayer`
   - `LlamaModel`
   - `LlamaForCausalLM`
+- `vllm/model_executor/layers/activation.py::SiluAndMul`
 - `vllm/model_executor/layers/attention/attention.py::Attention`
 - `vllm/model_executor/layers/rotary_embedding/`
 - `vllm/model_executor/layers/logits_processor.py::LogitsProcessor`
 - `vllm/sampling_params.py::SamplingParams`
+- `vllm/v1/engine/input_processor.py::InputProcessor`
+- `vllm/v1/kv_cache_interface.py`（`AttentionSpec`、`MLAAttentionSpec`）
+- `vllm/v1/sample/ops/topk_topp_sampler.py`、`vllm/v1/sample/ops/topk_topp_triton.py`
+- `vllm/v1/worker/gpu/model_runner.py::GPUModelRunner`
+- `vllm/v1/worker/gpu/input_batch.py`（`_combine_sampled_and_draft_tokens_kernel`、`_get_num_sampled_and_rejected_kernel`）
 - `vllm/v1/worker/gpu/sample/sampler.py::Sampler`
+- `vllm/v1/worker/gpu/sample/prompt_logprob.py::PromptLogprobsWorker`
+- `vllm/v1/worker/gpu/sample/gumbel.py`、`penalties.py`、`bad_words.py`、`logit_bias.py`
+- `vllm/v1/worker/gpu/sample/logits_processor/interface.py`
 - `docs/design/model_runner_v2.md`
-- `tests/test_sampling_params.py`
-- `tests/v1/sample/test_sampling_params_e2e.py`
-- `tests/v1/sample/test_topk_topp_sampler.py`
+- `tests/test_sampling_params.py`、`tests/samplers/test_non_finite_params.py`
+- `tests/v1/worker/test_gpu_gumbel_sample.py`、`tests/v1/worker/test_gpu_bad_words.py`、`tests/v1/worker/test_gpu_logit_bias.py`
+- `tests/v1/sample/test_sampling_params_e2e.py`、`tests/v1/sample/test_topk_topp_sampler.py`
 - `tests/kernels/core/test_rotary_embedding.py`
+- `tests/v1/attention/test_backend_per_kind.py`、`tests/v1/attention/test_cuda_backend_probe_errors.py`
 - `examples/basic/offline_inference/basic.py`
 - [第 01 章实验记录](../../experiments/ch01-minimal-inference.md)
 
 ## 完成状态
 
-> **本节先看：** 这里区分正文完成、静态源码核对和真实 GPU 运行验证。没有执行过的实验不会因为正文完整就被标记为已验证。
+> **本节先看：** 这里区分正文完成、静态源码核对和真实 GPU 运行验证。没有在 GPU 上实际执行过的实验，不会提前标成已验证。
 
 - [x] 核心概念从 token 讲到自回归循环。
-- [x] Attention、RoPE、sampling、prefill/decode、KV Cache 有公式与图解。
-- [x] 提供可运行的最小模型、数值推导和 6 个单元测试。
-- [x] 映射到固定 commit 的 Llama、Attention、LogitsProcessor 和 MRV2 Sampler。
+- [x] Attention、RoPE、sampling、prefill/decode、KV Cache 均配有直觉、小例子、公式与图示。
+- [x] 提供可运行的最小模型、数值推导脚本和 6 个单元测试。
+- [x] 映射到固定 commit（`04493a58325153c58b373ef0546ddc87a6ef036a`）的 Llama、Attention、LogitsProcessor 和 GPU Sampler。
 - [x] 包含异常路径、设计取舍、自检题、答案和源码追踪题。
 - [ ] 在真实 NVIDIA GPU 上执行预训练模型与 vLLM runtime trace。
 
-本章内容已经完整，`content_complete=true`；`runtime_verified=false`，待 GPU 动态验证。
-
+本章正文与静态源码核对已完成，`content_complete=true`；`runtime_verified=false`，待 GPU 动态验证。

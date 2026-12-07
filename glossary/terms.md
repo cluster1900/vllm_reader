@@ -33,12 +33,11 @@
 | EngineCore | V1 中拥有 Scheduler、KV Cache 管理并协调模型执行的后端核心。 |
 | Executor | 将模型执行操作派发到一个或多个 Worker 的抽象层。 |
 | Worker | 管理设备环境、模型加载和执行入口的组件；是否位于独立进程由 Executor 决定。 |
-| Model Runner | 准备模型输入、执行 forward、组织 sampling 和维护执行状态的组件。 |
-| MRV1 / MRV2 | vLLM V1 Engine 内部的两代 Model Runner；不要与 Engine V0/V1 混淆。 |
+| Model Runner | 准备模型输入、执行 forward、组织 sampling 和维护执行状态的组件；GPU 路径现统一使用新一代架构（设计文档常称 MRV2），不要与引擎架构 V0/V1 混淆。 |
 | CUDA Graph | 捕获并重放一组 GPU 操作，以减少重复 kernel launch 的 CPU 开销。 |
 | torch.compile | PyTorch 对模型图进行捕获、变换和编译的执行机制。 |
 | Tensor Parallelism | 将同一层的参数和计算切分到多个设备。 |
-| Pipeline Parallelism | 将不同模型层分配到不同 stage，并在 stage 间传递中间张量。 |
+| Pipeline Parallelism | 将不同模型层分配到不同 stage，并在 stage 间经 `PPTransport`（copy engine 或 NCCL）传递中间张量。 |
 | Data Parallelism | 多个模型副本处理不同请求或 batch 的并行方式。 |
 | Expert Parallelism | 将 MoE 的不同 experts 分布到不同设备。 |
 | Collective | 多个 rank 共同参与的通信操作，例如 all-reduce、all-gather、all-to-all。 |
@@ -91,7 +90,7 @@
 | PCP / DCP | Prefill / Decode Context Parallel；PCP 增加 worker 维度，DCP 复用已有 ranks，合法组合须查配置。 |
 | LSE | Log-Sum-Exp，$\log\sum_j\exp(s_j)$；保留局部 softmax 的归一化总量，供跨分块或 rank 合并。 |
 | SLO / goodput | 预先规定的服务目标 / 每秒同时满足所配置目标的成功请求数。 |
-| TPOT / E2EL | 对 `N>1` 的请求，TPOT 为 `(E2EL-TTFT)/(N-1)`；E2EL 从请求函数内 HTTP 调用前的计时点到适配器规定的末事件。一个事件不保证等于一个 token。 |
+| TPOT / E2EL | 对 $N_{\mathrm{out}}>1$ 的请求，TPOT 为 $(\mathrm{E2EL}-\mathrm{TTFT})/(N_{\mathrm{out}}-1)$；E2EL 从请求函数内 HTTP 调用前的计时点到适配器规定的末事件。一个事件不保证等于一个 token。 |
 | Percentile / p99 | 对样本排序后的百分位；p99 不是最大值，计算需明确插值方法与样本量。 |
 | CV | 标准差除以均值，表示相对波动；均值为零时不能直接作此除法。 |
 | RPS / TPS | 每秒请求数 / 每秒 token 数；TPS 必须指明输入、输出或两者总和。 |
@@ -101,7 +100,7 @@
 | Static memory pool | 启动时按预算预分配、运行时复用的内存池；KV 池不等于全部可用显存，请求 free 通常只释放池内引用。 |
 | Capture / replay | 记录操作及依赖 / 重放可执行图；只作用于已捕获且满足条件的区域，不等于整个 step 只需一次提交。 |
 | Column / row parallel | 沿线性层输出维 / 输入维切分；基础 dense TP 中可配对避免中间 gather，实际通信依配置与实现而定。 |
-| Little’s Law | $L=\lambda W$：在适用条件和一致观察边界下，平均系统请求数=有效到达率×平均停留时间；不单独预测 p99 或过载发散曲线。 |
+| Little’s Law | $n_{\mathrm{sys}}=\lambda\overline{\Delta t}_{\mathrm{sys}}$：在适用条件和一致观察边界下，平均系统请求数=有效到达率×平均停留时间；不单独预测 p99 或过载发散曲线。 |
 
 
 ## 进阶分支中会遇到的术语

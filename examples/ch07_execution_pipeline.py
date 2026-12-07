@@ -92,19 +92,14 @@ class IntermediateTensors:
 @dataclass(frozen=True)
 class ModelRunnerOutput:
     req_ids: list[str]
-    # Teaching-only index kept for the tests; upstream ModelRunnerOutput dropped
-    # `req_id_to_index` in #63373 (05caae03) and callers enumerate `req_ids`.
+    # Teaching-only index for convenient lookup in examples/tests;
+    # upstream callers enumerate `req_ids`.
     req_id_to_index: dict[str, int]
     sampled_token_ids: list[list[int]]
 
 
 def select_executor_backend(backend: str) -> str:
-    """Mirror the important branches in Executor.get_class.
-
-    In vLLM v0.33.0 (4ba787ec) the "ray" branch always returns RayExecutorV2:
-    the legacy RayDistributedExecutor and the VLLM_USE_RAY_V2_EXECUTOR_BACKEND
-    switch were removed (#61712, #62228), so there is no second Ray choice.
-    """
+    """Mirror the primary branches in Executor.get_class."""
 
     if backend == "uni":
         return "UniProcExecutor"
@@ -319,6 +314,9 @@ class PersistentModelRunner:
     def execute_model(
         self, step: SchedulerStep, intermediate: IntermediateTensors | None = None
     ) -> IntermediateTensors | None:
+        # Teaching-only strict guard: upstream GPUModelRunner currently overwrites
+        # execute_model_state without raising, whereas this simulator fails loudly
+        # so contract tests catch a missing sample_tokens() call.
         if self.execute_model_state is not None:
             raise RuntimeError("sample_tokens must consume the previous execute state")
         self._update_requests(step)

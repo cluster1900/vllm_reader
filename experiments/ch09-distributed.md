@@ -1,15 +1,9 @@
 # 第09章分布式实验记录
 
-2026-10-08 复跑：本章 CPU 教学程序与测试结果见
-[全项目文档复核记录](../meta/full-document-review-2026-10-08.md)。以下历史观察保留原日期；
-待执行的 GPU 步骤仍是实验方案，不表示已经运行。
-
-2026-09-08 全书复核补记：本地 CPU 重跑的版本、环境、命令与结果统一记录在
-[全书检查报告](../meta/full-book-review-2026-09-08.md)。下文历史输出保留原日期；GPU
-实验表格是待执行模板，空白不代表零值或测试通过。
-
-> 本文件用于真实 NVIDIA GPU、NCCL、Ray 或多机环境。不要用教学模拟器的结果替代真实
-> 运行记录；没有执行的项目填写“未执行”和原因。
+> 本文件是面向真实 NVIDIA GPU、NCCL、Ray 或多机环境的待执行实验模板（绑定 vLLM
+> commit `04493a58325153c58b373ef0546ddc87a6ef036a`）。当前机器仅通过了无 GPU 的
+> `examples/ch09_parallel_topology.py` 拓扑教学测试；不要用教学模拟器结果替代真实
+> 运行记录，空白表格不代表零值或已通过，未执行项请填写“未执行”及原因。
 
 ## 1. 实验目标
 
@@ -26,7 +20,7 @@
 |---|---|
 | 日期 | |
 | Reader commit / dirty diff | |
-| vLLM commit | `5893426b88f7b3cd21101d194eb1c6f0a6f0e27b` |
+| vLLM commit | `04493a58325153c58b373ef0546ddc87a6ef036a` |
 | 模型与 revision | |
 | tokenizer revision | |
 | 节点数 / 每节点 GPU | |
@@ -100,12 +94,12 @@
 
 ## 8. PP 对照
 
-| PP | stage layer ranges | batch queue | activation shape | send/recv ms | bubble % | peak GiB | output tok/s |
-|---:|---|---:|---|---:|---:|---:|---:|
-| 1 | | | | | | | |
-| 2 | | | | | | | |
+| PP | PP transport (`VLLM_PP_TRANSPORT`) | stage layer ranges | batch queue | activation shape | send/recv ms | bubble % | peak GiB | output tok/s |
+|---:|---|---|---:|---|---:|---:|---:|---:|
+| 1 | | | | | | | | |
+| 2 | | | | | | | | |
 
-检查异步 send handle 完成前 buffer 是否保持不变，并保存 timeline 截图路径。
+检查 `PPTransport`（`copy_engine` 或 `nccl`）在异步 send 完成前 buffer 是否保持不变，并保存 timeline 截图路径。
 
 ## 9. DP 时间序列
 
@@ -159,10 +153,3 @@ DCP 必须额外记录 partial output、LSE 和合并路径，确认不是简单
 - 适用的 workload 和硬件范围：
 - 尚未解释的异常：
 - 后续实验：
-
-
-## v0.32.0 教学更新（2026-10-19）
-
-新增 PCP-only decode 请求 owner 与 PCP+DCP 查询复制的纯 Python 对照，并测试 PCP+PP 的形式拓扑。
-无 GPU/PP/DCP 集成运行，拓扑算式不证明模型组合受支持；仍需逐项检查 PCPManager.validate_config。
-旧实验记录保留原基线；本次实际测试结果见新版升级报告。

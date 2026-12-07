@@ -3,14 +3,14 @@ title: "第10章 实验、性能分析与优化"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 05caae03c20f69436ff7ec23ded339ea104f1a01
+source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
 source_branch: main
 source_dirty: false
-verified_at: 2026-11-10
+verified_at: 2026-12-07
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-10-08
+pedagogy_reviewed_at: 2026-12-07
 scope: "端到端 benchmark、指标语义、profiling、参数实验、归因和回归验证"
 prerequisites:
   - 第04章
@@ -47,9 +47,9 @@ flowchart TD
     G --> D[Decision and limits]
 ```
 
-> **读图方法：** 阅读“本章定位”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 这是一条从上到下的单向实验闭环：先定负载与 SLO、测出可复现 baseline，再用指标与 trace 提出假设，每次只做一项可控改动并重复对照，最后过正确性门槛再写结论与适用边界。如果任意一步没过关，都要回到对应上游补证据。
 
-本章绑定源码 revision `05caae03c20f69436ff7ec23ded339ea104f1a01`（vLLM `main`，提交日期 2026-11-09，美国太平洋时间；2026-11-10 核对源码引用与行号）。
+本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交日期 2026-12-07；2026-12-07 核对源码引用）。
 
 ## 阅读目标
 
@@ -59,7 +59,7 @@ flowchart TD
 2. 选择 latency、offline throughput、online serve、component 或 kernel benchmark。
 3. 构造固定、Poisson、burst、ramp-up 和 trace replay workload。
 4. 区分客户端排队、服务端 Scheduler queue、prefill、decode 与 detokenization 时间。
-5. 使用 vLLM 日志、Prometheus、PyTorch Profiler、Proton 和 Nsight Systems 分层定位。
+5. 使用 vLLM 日志（含非阻塞 GPU 迭代计时）、Prometheus、PyTorch Profiler、Proton 和 Nsight Systems 分层定位。
 6. 设计单变量实验、参数扫描和 Pareto 选择，而不是只找单一最大 tokens/s。
 7. 对 Scheduler、KV Cache、compile/CUDA Graph 和多 GPU 参数做有边界的优化。
 8. 把正确性、错误率、尾延迟、显存和稳定性纳入回归门槛。
@@ -90,11 +90,11 @@ benchmark 测性能，profiler 解释耗时所在。先保留原始样本，再�
 
 ## 10.1 先定义“谁觉得快”
 
-> **本节先看：** 本节要回答：**先定义谁觉得快**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+性能调优最常见的误区，是还没说清服务对象就开始改参数。下面先对齐不同使用场景的关注点和四类优化目标。
 
 ### 10.1.1 不同使用者的目标不同
 
-> **本节先看：** 下面先用表格整理“不同使用者的目标不同”。先横向比较每一列解决的问题和适用边界，再把具体名称映射到源码。
+同一套部署在不同业务眼里可能一个是“很快”，另一个是“不可用”。下表把六类典型场景的核心指标和可接受代价并排对照：
 
 | 角色或场景 | 更关心的指标 | 可能接受的代价 |
 |---|---|---|
@@ -110,7 +110,7 @@ benchmark 测性能，profiler 解释耗时所在。先保留原始样本，再�
 
 ### 10.1.2 四种常见优化目标
 
-> **本节先看：** 下面先给出“四种常见优化目标”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+动手测性能之前，先明确本次实验到底想回答下面四个问题中的哪一个：
 
 1. **降低空载延迟**：系统几乎没有排队时，一个请求最快能多快。
 2. **提高峰值容量**：在可接受错误率下最大 request/token throughput。
@@ -124,11 +124,11 @@ benchmark 测性能，profiler 解释耗时所在。先保留原始样本，再�
 
 ## 10.2 在请求时间线上定义指标
 
-> **本节先看：** 本节要回答：**在请求时间线上定义指标**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+延迟指标之所以常被算错，是因为大家直接套名字而不画时间线。本节沿着一次流式请求从产生到结束的几个关键时刻，把客户端能测到的指标逐一落到源码时钟语句上。
 
 ### 10.2.1 客户端看到的时间线
 
-> **本节先看：** 这一小节先用图建立“客户端看到的时间线”的整体路径。先找输入、关键状态和输出，再阅读图后的源码解释，不必一开始记住全部节点。
+先看客户端视角下，一条请求经过负载生成器、并发信号量、服务端引擎与 GPU 的完整时间线：
 
 ```mermaid
 sequenceDiagram
@@ -146,7 +146,7 @@ sequenceDiagram
     A-->>L: final measured event at t_last
 ```
 
-> **读图方法：** 这是“客户端看到的时间线”的时序图。先从左到右确认参与者分别负责什么，再从上到下追踪消息；第一遍只看正常路径，第二遍再看返回、异步消息和失败分支。
+> **读图方法：** 从左到右先分清四个参与者，再从上到下标出四个客户端时钟点 `t_arrival`、`t_send`、`t_first`、`t_last`。重点看 `t_arrival` 到 `t_send` 这一段在客户端信号量里单独计为排队等待，而 TTFT 和 E2EL 都从 `t_send` 起算。
 
 先采用每个内容事件对应一个 token 的教学模型。所有 $t$ 来自同一客户端时钟，
 以下时间差统一用秒；$N_{\mathrm{out}}$ 是这个请求的输出 token 数，不是响应消息条数。由此定义：
@@ -174,10 +174,10 @@ $t_j$ 是第 $j$ 个被计入的流式事件的时刻，$t_1=t_{\mathrm{first}}$
 $\Delta t_{\mathrm{client\ queue}}$ 是请求在客户端 semaphore 前等的时间，$\mathrm{TTFT}$ 是首 token 时延，$\mathrm{ITL}_j$ 是第 $j-1$ 与第 $j$ 个事件的间隔（第 1 个事件前面没有“上一个事件”，所以从 $j=2$ 起），
 $\mathrm{E2EL}$ 是端到端时延；单位都是秒。
 
-**怎么算出来：**这四个式子是定义式，每个差值对应源码里一条读时钟语句。以 completion 适配器为例：`st = time.perf_counter()` 记下 $t_{\mathrm{send}}$（`vllm/benchmarks/lib/endpoint_request_func.py:248`）；
-首个被计入的事件执行 `output.ttft = timestamp - st`（`:289`）；之后每个事件把 `timestamp - most_recent_timestamp` 追加进 `output.itl`（`:293`）；
-结束时 `output.latency = most_recent_timestamp - st`（`:313`）。客户端排队则在 `vllm/benchmarks/serve.py:1016`：`output.client_queue_time = output.start_time - request_arrival_time`，其中 `request_arrival_time` 在创建请求任务时读取（`:1110`）。
-chat 适配器的对应语句在 `:450`、`:487`、`:491`、`:514`，形状相同。
+**怎么算出来：**这四个式子是定义式，每个差值对应源码里一条读时钟语句。以 completion 适配器（`vllm/benchmarks/lib/endpoint_request_func.py` 的 `async_request_openai_completions`）为例：`st = time.perf_counter()` 记下 $t_{\mathrm{send}}$；
+首个被计入的事件执行 `output.ttft = timestamp - st`；之后每个事件把 `timestamp - most_recent_timestamp` 追加进 `output.itl`；
+结束时 `output.latency = most_recent_timestamp - st`。客户端排队则在 `vllm/benchmarks/serve.py` 的 `benchmark`（内部 `limited_request_func`）中记录：`output.client_queue_time = output.start_time - request_arrival_time`，其中 `request_arrival_time` 在创建请求任务前读取。
+chat 适配器（`async_request_openai_chat_completions`）的四处计时语句结构相同。
 
 再取一个教学用的请求走一遍（数字不是实测）：$t_{\mathrm{arrival}}=0$，$t_{\mathrm{send}}=0.2$，5 个事件的时刻依次是 $0.50$、$0.53$、$0.60$、$0.65$、$0.70$（秒），即 $t_{\mathrm{first}}=0.50$、$t_{\mathrm{last}}=0.70$。
 
@@ -186,11 +186,11 @@ chat 适配器的对应语句在 `:450`、`:487`、`:491`、`:514`，形状相�
 - $\mathrm{ITL}_2,\dots,\mathrm{ITL}_5$ 依次是 $0.53-0.50=0.03$、$0.60-0.53=0.07$、$0.65-0.60=0.05$、$0.70-0.65=0.05$ 秒，共 $N_{\mathrm{out}}-1=4$ 个样本；
 - $\mathrm{E2EL}=0.70-0.2=0.5$ 秒。
 
-单位检查：每个量都是两个时间戳相减，所以都是秒。$\mathrm{E2EL}$ 从 $t_{\mathrm{send}}$ 起算，不含那 0.2 秒客户端排队；需要含排队时，`serve.py:1362-1368` 另报 `e2el_including_client_queue`
+单位检查：每个量都是两个时间戳相减，所以都是秒。$\mathrm{E2EL}$ 从 $t_{\mathrm{send}}$ 起算，不含那 0.2 秒客户端排队；需要含排队时，`vllm/benchmarks/serve.py` 的 `benchmark` 另报 `e2el_including_client_queue`
 （$=\mathrm{E2EL}+\Delta t_{\mathrm{client\ queue}}$，仅在设置了 max concurrency 且 request rate 有限时），本例是 $0.5+0.2=0.7$ 秒。
 
 **核对：**随书 `examples/ch10_benchmark_reasoning.py` 的 `RequestTrace(arrival_time=0.0, send_time=0.2, token_times=(0.50, 0.53, 0.60, 0.65, 0.70), prompt_tokens=1)`
-给出的 `client_queue_time`、`ttft`、`itls`、`e2el` 与上面一致（浮点误差在 $10^{-12}$ 秒以内）；`ttft`、`itls` 与上面的定义同义，`e2el` 只在 `last_response_time` 未设置时与定义同义（设置后，$t_{\mathrm{last}}$ 改取适配器给出的末计时点 `last_response_time`，而不是最后一个事件的时刻）。
+给出的 `client_queue_time`、`ttft`、`itls`、`e2el` 与上面一致（浮点误差在 $10^{-12}$ 秒以内）。在当前版本（`04493a58`）的 vLLM `completions` / `chat` / `responses` 流式适配器中，末尾仅含 `usage` 或终结事件的消息**不会**推进末时间戳，因此默认不设置 `last_response_time` 时即与 vLLM 口径一致（$t_{\mathrm{last}}$ 取最后一个输出 token 事件的时刻）；`last_response_time` 仅作为可选覆盖项，用于兼容会把末尾非 token 帧也计入 E2EL 的旧版或非 vLLM 端点。
 
 若输出 token 数 $N_{\mathrm{out}}>1$：
 
@@ -212,14 +212,12 @@ $N_{\mathrm{out}}=1$ 时首 token 之后没有 token，分母为 0，所以要�
 
 代入上面的算例：$\mathrm{TPOT}=\frac{0.5-0.3}{5-1}=0.05$ 秒/token，恰好等于 4 个 ITL 样本的平均 $\frac{0.03+0.07+0.05+0.05}{4}=0.05$。单位检查：秒 $\div$ token $=$ 秒/token。
 
-**核对：**`vllm/benchmarks/serve.py:655-658`：`if output_len > 1:` 才计算 `tpot = (latency - ttft) / (output_len - 1)`，与上式一致。
-但源码里的 `output_len` 优先取 usage 的 `completion_tokens`，缺失时才用 tokenizer 重数（`:636-651`），所以分母是 token 数，不是事件数：
+**核对：**`vllm/benchmarks/serve.py` 的 `calculate_metrics` 只有在 `output_len > 1` 时才计算 `tpot = (latency - ttft) / (output_len - 1)`，与上式一致。
+但源码里的 `output_len` 优先取 usage 的 `completion_tokens`，缺失时才用 tokenizer 重数，所以分母是 token 数，不是事件数：
 一个事件带多个 token 时，TPOT 仍按 token 数平摊，而 ITL 样本数是事件数减 1，“TPOT 等于 ITL 平均”只在上面“一事件一 token”的教学模型里成立。
-另外，usage 里没有 token 数且没有 tokenizer 时（`tokenizer is None`），`output_len` 被记为 1（`:638-640`），不满足 `output_len > 1`，这个请求不产生 TPOT 样本（goodput 判定里按 0 处理）。
+另外，usage 里没有 token 数且没有 tokenizer 时（`tokenizer is None`），`output_len` 被记为 1，不满足 `output_len > 1`，这个请求不产生 TPOT 样本（goodput 判定里按 0 处理）。
 
-### 生活化直觉：聊天体验与测量指标怎样对应
-
-用户体感可以帮助理解指标，但网页上的一个汉字不等于模型 token，也不等于一条
+**生活化直觉：聊天体验与测量指标怎样对应。** 用户体感可以帮助理解指标，但网页上的一个汉字不等于模型 token，也不等于一条
 SSE 事件。下表沿用本章 `bench serve` 的客户端计时起点，并与“点击发送”的 UI
 体验区分；阈值由业务 SLO 决定，没有通用的阅读速度换算标准。
 
@@ -228,18 +226,9 @@ SSE 事件。下表沿用本章 `bench serve` 的客户端计时起点，并与�
 | TTFT | 等待首次响应 | 请求函数内 HTTP 调用前的计时点，到首个被适配器计入的流式事件 | 不含请求函数前的 semaphore 排队；也未必等于首个可见汉字 |
 | TPOT | 首次响应后的平均生成速度 | $\frac{\mathrm{E2EL}-\mathrm{TTFT}}{N_{\mathrm{out}}-1}$，$N_{\mathrm{out}}>1$ | 单位为秒/token，不能按汉字数计算 |
 | ITL | 流式更新是否有长间隔 | 相邻被计入的流式事件间隔 | 事件可能含多个 token，不是逐字时间 |
-| E2EL | 等待整个回复结束 | 请求函数内 HTTP 调用前的计时点，到适配器规定的末计时点 | 相同口径且 $N_{\mathrm{out}}>1$ 时为 $\mathrm{TTFT}+(N_{\mathrm{out}}-1)\,\mathrm{TPOT}$ |
+| E2EL | 等待整个回复结束 | 请求函数内 HTTP 调用前的计时点，到最后一个输出 token 事件（vLLM 流式适配器中，末尾 usage-only / 终结帧不延长 E2EL） | 相同口径且 $N_{\mathrm{out}}>1$ 时为 $\mathrm{TTFT}+(N_{\mathrm{out}}-1)\,\mathrm{TPOT}$ |
 
-**白话：**表里 TPOT 与 E2EL 两行互为移项：知道 TTFT、TPOT 和 token 数，就能算出 E2EL，反过来也一样。
-
-**其中：**符号同 10.2.1：$N_{\mathrm{out}}$ 是输出 token 数，TTFT、E2EL 的单位是秒，TPOT 的单位是秒/token。
-
-**怎么算出来：**把 $\mathrm{TPOT}=\frac{\mathrm{E2EL}-\mathrm{TTFT}}{N_{\mathrm{out}}-1}$ 两边乘 $N_{\mathrm{out}}-1$、再加 $\mathrm{TTFT}$，
-得 $\mathrm{E2EL}=\mathrm{TTFT}+(N_{\mathrm{out}}-1)\,\mathrm{TPOT}$：首 token 的等待，加上其余 $N_{\mathrm{out}}-1$ 个 token 各自的平均耗时。
-例如生成 5 个 token，$\mathrm{TTFT}=0.3$ 秒、$\mathrm{TPOT}=0.05$ 秒/token，则 $\mathrm{E2EL}=0.3+(5-1)\times0.05=0.5$ 秒；若用户在发送
-之前已经等待 0.2 秒，UI 的总体验还需单独计入这段等待。
-
-**核对：**与 10.2.1 的算例（$0.3$、$0.05$、$0.5$）一致。
+将上面的 TPOT 定义移项即得 $\mathrm{E2EL}=\mathrm{TTFT}+(N_{\mathrm{out}}-1)\,\mathrm{TPOT}$（同一口径且 $N_{\mathrm{out}}>1$）；若要还原用户在 UI 中从点击发送算起的总等待，还需另外加上发送前的客户端排队时间。
 
 [源码] `vllm/benchmarks/serve.py` - `calculate_metrics`
 
@@ -255,7 +244,7 @@ SSE 事件。下表沿用本章 `bench serve` 的客户端计时起点，并与�
 
 ### 10.2.2 ITL 与 TPOT 不是同一个统计量
 
-> **本节先看：** 下面先给出“ITL 与 TPOT 不是同一个统计量”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+两者都衡量首 token 之后的生成节奏，但聚合粒度不同，直接混用会看错尾延迟：
 
 - ITL 是每两个流式事件之间的样本，长请求会贡献更多样本。
 - TPOT 是每个请求一个平均值，每个请求在分位数中权重相同。
@@ -267,34 +256,35 @@ SSE 事件。下表沿用本章 `bench serve` 的客户端计时起点，并与�
 ### 10.2.3 chunk 不一定严格等于 token
 
 `vllm/benchmarks/lib/endpoint_request_func.py` 在流式响应中按收到的有效消息记录时间；某些 serving backend
-可能在一个 chunk 中携带多个 tokens。当前 benchmark 会优先使用 usage 中的 completion
-token 数，缺失时可能重新 tokenize 文本；ITL 列表则来自流式事件间隔。
+或开启 speculative decoding 后，单个 chunk 可能携带多个 tokens。`bench serve` 优先使用 usage 中的 completion
+token 数，缺失时才重新 tokenize 文本；ITL 列表则来自流式事件间隔。
 
-所以跨 backend 比较前必须确认：
+计算每秒峰值输出速率 `max_output_tokens_per_s` 时，`vllm/benchmarks/serve.py` 的 `calculate_metrics`
+会给每个输出事件乘上权重 `actual_output_lens[i] / len(token_times)`（而不是把每个 chunk 简单按 1 个 token 计），
+避免 speculative decoding 一次吐出多个 token 时低估峰值吞吐；当服务端启用了 speculative decoding 时，结果还会同时汇报
+来自 Prometheus 增量的 `spec_decode_verified_tokens` 等验证统计。
+
+所以跨 backend 或跨配置比较前必须确认：
 
 - streaming 是否开启；
 - backend 是否逐 token flush；
 - usage 是否返回真实 token 数；
 - tokenizer 是否与服务端一致。
 
-**当前适配器的首/末事件规则。** completion 与 chat 适配器只在含 choices 的消息上
-更新末时间戳；chat 的 trailing usage-only 消息不再延长 E2EL。与旧版对比时，这一计时修正本身
-就可能降低 chat 的 E2EL/TPOT，不能当作 GPU 提速。
+**进阶：流式适配器源码细节（第一遍可略过）**
 
-v0.33.0 又把 chat 适配器的“首事件”判定收紧：只有 `_choice_has_streamed_output()`
-（`vllm/benchmarks/lib/endpoint_request_func.py:398`）为真的 choice 才算已流出输出，才会启动 TTFT、
-追加 ITL 并推进末时间戳。判定规则是：`delta` 里有非空的 `content`、`reasoning`、`tool_calls` 或
-`function_call`；或者 `content` 恰为空串且**没有** `role` 字段（例如一个特殊 token 在
-`skip_special_tokens` 下解码成空串，仍是真实生成的 token）。只带 `role` 的开头元数据消息不再触发首事件计时。
-所以 chat 的 TTFT 现在对准第一个真正承载输出的 chunk，而不是“第一条带 choices 的消息”；
-它和 v0.32.0 的差异取决于服务端把 role 消息放在首个输出之前多久，不能当作服务端变快或变慢
-（[dcf8158cd](https://github.com/vllm-project/vllm/commit/dcf8158cd)，
-[#62341](https://github.com/vllm-project/vllm/pull/62341)）。
+completion 与 chat 适配器只在收到有效输出消息时推进末时间戳，末尾的
+usage-only 消息只记录 token 数而不延长 E2EL。在 chat 适配器中，只有 `_choice_has_streamed_output`
+（`vllm/benchmarks/lib/endpoint_request_func.py`）返回真的 choice 才算已流出输出，才会触发 TTFT、
+追加 ITL 并推进末时间戳。具体判定规则是：`delta` 里包含非空的 `content`、`reasoning`、`reasoning_content`、
+`tool_calls` 或 `function_call`；或者 `content` 恰为空串且**没有** `role` 字段（例如特殊 token 在
+`skip_special_tokens` 下解码成空串，仍是真实生成的 token）。开头只带 `role` 的元数据消息不会触发首事件计时，
+从而让 chat 的 TTFT 对准第一个真正承载输出的 chunk。
 
 ```mermaid
 flowchart TD
     MSG["收到一条 SSE data 消息并解析 JSON"] --> USAGE["先调用 _update_server_metrics: 若带 metrics 则记录服务端耗时"]
-    USAGE --> OUT{"choices 非空, 且 choices[0] 的 delta 有 content/reasoning/tool_calls/function_call, 或 content 为空串且无 role?"}
+    USAGE --> OUT{"choices 非空, 且 choices[0] 的 delta 含 content/reasoning/reasoning_content/tool_calls/function_call, 或 content 为空串且无 role?"}
     OUT -->|"否: 没有形成已流出输出的消息, 例如 usage-only 消息或只有 role 的开头消息"| UG{"带 usage?"}
     UG -->|"是: 包括同时带 usage 的 role-only 消息"| TOK["记录 completion_tokens 与 prompt_tokens, 不推进末时间戳"]
     UG -->|"否"| IGN["不计时"]
@@ -305,20 +295,21 @@ flowchart TD
     ITL --> END
 ```
 
-> **读图方法：** 这是 chat 适配器处理每条流式消息的判定图。先看第一道判定“这条消息是否形成已流出输出”，只有通过的消息才能产生 TTFT 或 ITL；没通过的消息一律走左侧分支，源码里这是 `if … elif usage` 的 `elif`（`endpoint_request_func.py:497`），所以只要带 usage 就记 token 数，不论 choices 是否为空，也不改变任何计时。
+> **读图方法：** 这是 chat 适配器处理每条流式消息的判定图。先看第一道判定“这条消息是否形成已流出输出”，只有通过的消息才能产生 TTFT 或 ITL；没通过的消息一律走左侧分支，对应 `async_request_openai_chat_completions` 中的 `elif usage` 分支，所以只要带 usage 就记 token 数，不论 choices 是否为空，也不改变任何计时。
 
-此外，v0.33.0 不再对每个网络读到的字节块先 `strip()`：completion、chat、audio 三个适配器都直接把原始字节
-交给 `StreamedResponseHandler` 按 SSE 消息边界拼接，避免首尾空白在传输分块边界被吞掉
-（[02d69c663](https://github.com/vllm-project/vllm/commit/02d69c663)，
-[#51172](https://github.com/vllm-project/vllm/pull/51172)）。
+在字节流拼接上，completion、chat、responses 与 audio 等流式适配器都直接把原始网络字节交给 `StreamedResponseHandler`
+用增量 UTF-8 解码器按 SSE 消息边界重组，不对单个网络分块提前做 `strip()`，避免多字节字符或首尾空白在分块边界被意外破坏。
 
-此版本还增加 `openai-responses` 适配器：文本 delta 和 reasoning delta 都参与 TTFT/ITL
-计时，仅文本 delta 累积到返回文本；usage 从终结事件取值，但终结事件不推进末时间戳。
-没有 token delta、缺少终结事件或收到错误事件均标记失败；不能直接套用 chat 的事件规则。
+对于 `openai-responses` 适配器（`async_request_openai_responses`），`_RESPONSES_TOKEN_DELTA_EVENTS`
+包含的文本、reasoning、tool call 参数与 code delta 事件都会参与 TTFT/ITL 计时，但只有 `response.output_text.delta`
+会累积到返回文本；usage 从终结事件（`response.completed` 或 `response.incomplete`）读取，终结事件不推进末时间戳。
+若整个流中未收到任何 token delta、缺少终结事件或收到错误事件，请求会直接标记为失败。
 
 [源码] `vllm/benchmarks/lib/endpoint_request_func.py` -
-`async_request_openai_completions`、`async_request_openai_chat_completions`、
-`async_request_openai_responses`
+`StreamedResponseHandler`、`_choice_has_streamed_output`、`async_request_openai_completions`、
+`async_request_openai_chat_completions`、`async_request_openai_responses`
+
+[源码] `vllm/benchmarks/serve.py` - `calculate_metrics`、`benchmark`
 
 ### 10.2.4 E2EL 不等于服务器纯推理时间
 
@@ -330,7 +321,7 @@ flowchart TD
 
 ## 10.3 吞吐与 goodput
 
-> **本节先看：** 本节要回答：**吞吐与 goodput**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+单个请求多快看延迟，整台机器能扛多少业务看吞吐与 goodput。这一节拆清三种容易混淆的吞吐分子、SLO 达标口径以及失败请求的统计原则。
 
 ### 10.3.1 三种吞吐分母相同，分子不同
 
@@ -366,9 +357,9 @@ $n_{\mathrm{req}}$ 是成功请求数（request）；$N_{\mathrm{in}}^{\Sigma}$�
 单位检查：个数除以秒得到“每秒个数”，分子是请求就是 request/s，是 token 就是 token/s。同一次运行里 $\mathrm{thr}_{\mathrm{tot}}$ 是 $\mathrm{thr}_{\mathrm{out}}$ 的 5 倍，
 这正是下一段说的：输入很长时 total tokens/s 会远高于 output tokens/s。
 
-**核对：**`vllm/benchmarks/serve.py:778-781`：`request_throughput=completed / dur_s`、`output_throughput=sum(actual_output_lens) / dur_s`、
-`total_token_throughput=(total_input + sum(actual_output_lens)) / dur_s`；`dur_s` 是 `:1123` 的 `benchmark_duration`；
-`total_input` 与输出 token 数只累计成功请求（`:653`；失败请求在 `:667` 记 0 个输出 token）。
+**核对：**`vllm/benchmarks/serve.py` 的 `calculate_metrics` 按 `request_throughput = completed / dur_s`、`output_throughput = sum(actual_output_lens) / dur_s`、
+`total_token_throughput = (total_input + sum(actual_output_lens)) / dur_s` 计算；`dur_s` 来自 `benchmark` 结算的 `benchmark_duration`；
+`total_input` 与输出 token 数只累计成功请求（失败请求记 0 个输出 token）。
 
 输入很长、输出很短时，total tokens/s 可能很高，却不能说明 decode 很快。报告 tokens/s
 时必须写清是 input、output 还是 total。
@@ -395,9 +386,9 @@ $G=85\div20=4.25\ \mathrm{request/s}$。同一次运行的请求吞吐是 $100\d
 因为 $n_{\mathrm{SLO}}\le n_{\mathrm{req}}$，$G$ 永远不会高于请求吞吐。只输出 1 个 token 的请求没有 TPOT 样本，判定时按 TPOT 为 0 处理（见 10.2.2）。
 单位检查：$n_{\mathrm{SLO}}$ 是请求个数，除以秒得 request/s，与 $\mathrm{thr}_{\mathrm{req}}$ 同单位，所以 $G$ 可以直接和它比较（$4.25$ 对 $5$）；三个阈值与各自的指标同单位，才能比较大小。
 
-**核对：**`vllm/benchmarks/serve.py:669-692`：每个已配置的阈值把对应的样本列表（`ttfts`、`all_tpots`、`e2els`）和阈值放进 `valid_metrics`、`slo_values`，
-毫秒阈值除以 `MILLISECONDS_TO_SECONDS_CONVERSION`（`:65`，值为 1000）；`is_good_req = all([s >= r for s, r in zip(slo_values, req_metric)])`
-即“实测值不超过阈值”，对应上式的 $\le$；`request_goodput=good_completed / dur_s`（`:779`）。
+**核对：**`vllm/benchmarks/serve.py` 的 `calculate_metrics` 对每个已配置的阈值把对应样本列表（`ttfts`、`all_tpots`、`e2els`）和阈值放进 `valid_metrics`、`slo_values`，
+毫秒阈值除以 `MILLISECONDS_TO_SECONDS_CONVERSION`（值为 1000）；`is_good_req = all([s >= r for s, r in zip(slo_values, req_metric)])`
+即“实测值不超过阈值”，对应上式的 $\le$；最后 `request_goodput = good_completed / dur_s`。
 
 当前 `bench serve` 的 goodput 对已配置门槛采用 AND 关系，只计成功请求。CLI 的
 `--goodput` 阈值用毫秒，计算时转为秒；未配置门槛时内部 `BenchmarkMetrics.request_goodput` 为 0，
@@ -416,7 +407,9 @@ flowchart LR
     D -- yes --> G[Good request]
 ```
 
-> **读图方法：** 这是“goodput 把 SLO 加入分子”的流程图。先从左向右只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 从左到右看一条成功请求如何连续经过 TTFT、TPOT、E2EL 三道门槛：只有已配置的门槛全部通过（AND）才进入 goodput 分子，任意一项不达标即落入 Not good。
+
+[源码] `vllm/benchmarks/serve.py` - `BenchmarkMetrics`、`calculate_metrics`、`parse_goodput`
 
 ### 10.3.3 failed requests 不能从报告中消失
 
@@ -428,7 +421,7 @@ flowchart LR
 
 ## 10.4 五层 benchmark 各自回答什么
 
-> **本节先看：** 这一小节先用图建立“五层 benchmark 各自回答什么”的整体路径。先找输入、关键状态和输出，再阅读图后的源码解释，不必一开始记住全部节点。
+刚上手 vLLM 时最容易把五层基准工具混为一谈：用离线吞吐工具猜线上延迟，或用单算子微基准推导系统吞吐。下图把五层工具按从底层到端到端的顺序排开：
 
 ```mermaid
 flowchart TB
@@ -441,7 +434,7 @@ flowchart TB
     O -. user impact .-> S
 ```
 
-> **读图方法：** 阅读“五层 benchmark 各自回答什么”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 从上到下五层逐级贴近真实业务（从单个 GPU 算子一直到带网络与随机到达的线上服务）；左侧虚线提醒你：下层跑分提升只是机制证据，必须逐层向上验证才能转化为用户收益。
 
 | 层级 | 代表工具 | 能回答 | 不能单独回答 |
 |---|---|---|---|
@@ -451,14 +444,15 @@ flowchart TB
 | Offline | `vllm bench throughput` | 一组已知请求的总处理能力 | HTTP、网络、真实到达过程 |
 | Online | `vllm bench serve` | 服务端到端吞吐、TTFT/ITL/E2EL | 单个 kernel 的精确归因 |
 
-优化证据通常要上下贯通：先用 trace 找到热点，再用组件或 kernel benchmark验证机制，最后
-回到 online workload 验证用户收益。
+除这五层主线外，vLLM 还内置了两类专项基准：一类是固定 shape 前向微基准 `vllm bench forward`（`vllm/benchmarks/forward/main.py`），跳过 Scheduler，按指定的 `(query_len, kv_len, num_draft_tokens)` batch 走真实 `execute_model` 路径，并把目标前向、采样和已配置 drafter 捕获为一次性 CUDA Graph 来测稳定态 GPU 耗时（不含 CPU 调度开销）；另一类是启动耗时基准 `vllm bench startup`（`vllm/benchmarks/startup.py`），专门隔离冷启动（临时空缓存目录）与热启动（复用编译缓存），对比总启动时间、编译时间以及服务模式下的就绪与首 token 时间（见 10.9.4）。
+
+如果你刚上手 vLLM，想先跑出第一个可信数字：看线上聊天或 API 体验直接用 `vllm bench serve`，测离线批量生成用 `vllm bench throughput`；排查具体瓶颈或验证单个改动时，再往下钻到 `bench latency`、`bench forward` 或组件微基准。优化证据通常要上下贯通：先用 trace 找到热点，再用组件或 kernel benchmark 验证机制，最后回到 online workload 验证用户收益。
 
 ---
 
 ## 10.5 `vllm bench latency`：固定批次完成时间
 
-> **本节先看：** 本节要回答：**`vllm bench latency`：固定批次完成时间**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+想在排除网络、HTTP 和随机到达干扰的情况下对比两个配置（例如 eager 与 CUDA Graph），最直接的入口是 `vllm bench latency`。
 
 ### 10.5.1 计时边界
 
@@ -476,18 +470,22 @@ latency = end - start
 
 ### 10.5.2 默认设计中的几个重要事实
 
-> **本节先看：** 下面先给出“默认设计中的几个重要事实”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+阅读或复现 `vllm bench latency` 结果时，先记住它默认的几个防干扰设定：
 
-- 默认有 10 次 warmup、30 次正式迭代。
+- 默认 `batch_size=8`、`input_len=32`、`output_len=128`，包含 10 次 warmup（`--num-iters-warmup`）和 30 次正式迭代（`--num-iters`）。
 - 输入和输出长度固定，`ignore_eos=True` 保证输出达到目标长度。
 - 可通过 `--disable-detokenize` 排除 detokenization。
-- V1 默认启用 prefix caching，但 latency benchmark 默认把它关闭，避免重复 dummy prompts
-  让后续迭代被 cache hit 人为加速。
+- V1 默认启用 prefix caching，但 latency benchmark 默认把它关闭（`enable_prefix_caching=False`），避免重复 dummy prompts 让后续迭代被 cache hit 人为加速。
+- 传入 `--profile` 时会在 warmup 后额外执行 1 轮带 profiler 的批次并直接返回，不与正式计时混在一起。
 - 输出平均值及 p10/p25/p50/p75/p90/p99，而不是只给一次时间。
+
+[源码] `vllm/benchmarks/latency.py` - `add_cli_args`、`main`
+
+[测试] `tests/benchmarks/test_latency_cli.py` - `test_bench_latency`
 
 ### 10.5.3 合适的使用场景
 
-> **本节先看：** 下面先给出“合适的使用场景”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+因为请求形状完全固定，它适合做受控的机制对比，但不能代表真实线上流量：
 
 - 比较 eager、compile 与 CUDA Graph 的稳定态固定 shape 开销；
 - 比较相同 batch 下 TP 或 attention backend；
@@ -500,12 +498,11 @@ latency = end - start
 
 ## 10.6 `vllm bench throughput`：离线总处理能力
 
-> **本节先看：** 本节要回答：**`vllm bench throughput`：离线总处理能力**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+当你的业务是把一批已知 prompt 尽快全部跑完（如数据标注、批量摘要）时，更贴合的基准是 `vllm bench throughput`。
 
 ### 10.6.1 所有请求都已知
 
-Offline throughput 把请求集合交给 `LLM.generate` 或 async engine，计时整个集合完成。它适合
-批量生成、数据处理和“尽快清空已知队列”的场景。
+Offline throughput 把请求集合交给 `LLM.generate`（或 `llm.chat` / async engine），计时整个集合完成。它适合批量生成、数据处理和“尽快清空已知队列”的场景。
 
 ```mermaid
 flowchart LR
@@ -516,55 +513,65 @@ flowchart LR
     T1 --> M[Requests/s and tokens/s]
 ```
 
-> **读图方法：** 这张图用于压缩“所有请求都已知”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 从左向右看清计时起点 `T0` 与终点 `T1`：数据采样和 `SamplingParams` 构造在计时之外，整个集合全部完成后再统一计算 requests/s 和 tokens/s。
 
 ### 10.6.2 实际 token 与预期 token
 
-对于能返回 `RequestOutput` 的 vLLM 路径，当前代码从真实 prompt token IDs 与 output token
-IDs 统计总量；拿不到 outputs 的路径则用请求中的 `prompt_len + expected_output_len` 估算。
-多模态且非 `vllm-chat` 路径还会明确警告 image tokens 计数可能不准确。
+对于能返回 `RequestOutput` 的同步 `vllm` 和 `vllm-chat` 路径，代码从真实 prompt token IDs 与 output token
+IDs 统计总量；而 `--async-engine`（`run_vllm_async`）或 `hf` 等拿不到 `RequestOutput` 列表的路径，则退回用请求中的
+`prompt_len + expected_output_len` 估算。多模态且非 `vllm-chat` 路径还会明确警告 image tokens 计数可能不准确。
 
-这意味着跨 backend 对比前，应确认分子来自实际 token 还是预期 token。
+这意味着跨 backend 或同步/异步模式对比前，应确认分子来自实际 token 还是预期 token。
 
-### 10.6.3 warmup 与 `prequeue_requests`
+### 10.6.3 warmup、`prequeue_requests` 与 DP/LoRA 边界
 
-> **本节先看：** 下面先给出“warmup 与 `prequeue_requests`”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+使用 `bench throughput` 做对照实验时，还有几个容易忽略的行为边界：
 
-- `--num-warmups` 使用另一 seed 生成单独 warmup requests，不计入正式时间。
-- `prequeue_requests` 先让 scheduling 暂停并把请求全部 enqueue，再唤醒调度；它用于排除逐个
-  enqueue 的差异，但不代表 online arrival。
-- async engine 路径为每个请求建立 generator，并等待所有 iterators 结束。
+- `--num-warmups` 使用 `seed + 1` 生成单独的 warmup requests，不计入正式时间。
+- `--prequeue-requests`（仅支持同步 `vllm`/`vllm-chat`，不支持 `--async-engine`）会先暂停调度（`llm.sleep(level=0, mode="abort")`）、把全部请求 enqueue 完再唤醒调度（`llm.wake_up(tags=["scheduling"])`）；它主要用于排除多模态图片渲染与调度交错带来的波动，但不代表 online arrival。
+- `--async-engine` 路径为每个请求建立 async generator，并用 `merge_async_iterators` 等待全部结束。
+- 离线 DP 仅支持 `external_launcher` 配合同步引擎（`filter_requests_for_dp` 按 `i % data_parallel_size == data_parallel_rank` 切分请求）；LoRA 支持 `--lora-assignment` 选择 `random` 或确定性的 `round-robin`（`assign_loras`）。
 
 修改 prequeue 策略会改变测试问题，不能把两种结果当作同一 workload 的直接 A/B。
+
+[源码] `vllm/benchmarks/throughput.py` - `run_vllm`、`_run_vllm_requests`、`filter_requests_for_dp`、`assign_loras`、`main`
+
+[测试] `tests/benchmarks/test_throughput_cli.py` - `test_bench_throughput`、`test_assign_loras_round_robin`
 
 ---
 
 ## 10.7 `vllm bench serve`：真实到达与流式体验
 
-> **本节先看：** 本节要回答：**`vllm bench serve`：真实到达与流式体验**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+要回答“上线后多少并发用户还能满足 TTFT/TPOT 目标”，必须用向真实 HTTP 服务发流式请求的 `vllm bench serve`。本节按源码执行顺序拆清预热隔离、并发控制与到达过程。
 
 ### 10.7.1 准备、warmup 与正式测量分开
 
 当前 `benchmark` 过程依次执行：
 
-1. endpoint ready check 的单请求试跑；
-2. 可选并发 warmup；
+1. 可选 endpoint ready check（`--ready-check-timeout-sec > 0` 时发送首条请求探测，默认 0 跳过）；
+2. 可选并发 warmup（`--num-warmups`）；
 3. 可选 `/start_profile`；
 4. 记录 Prometheus 中 speculative/diffusion 基线；
 5. 按到达过程创建正式请求 tasks；
-6. 等待所有 tasks 完成；
-7. 停止 profiler 并计算 metrics。
+6. 等待所有 tasks 完成并立即结算 `benchmark_duration`；
+7. 停止后台 probe（若开启）、停止 profiler 并计算 metrics。
 
-ready check 和 warmup 不进入正式 duration，但会改变 cache、compile 和连接状态。这是有意测
-稳定态；若目标是 cold-start，必须另建实验。
+ready check 和 `--num-warmups` 不进入正式 `benchmark_duration`，用来预热编译、CUDA Graph 和 HTTP 连接。
+为了避免预热请求顺手把正式 prompt 塞进 prefix cache，`vllm/benchmarks/serve.py` 的 `_with_unique_cache_salt`
+会给 ready check 和每次 warmup 请求的 `extra_body` 附带一个唯一的 `"cache_salt": f"warmup-{uuid.uuid4().hex}"`，
+让预热彼此隔离、也不提前命中正式请求。如果服务端不支持 `cache_salt` 并返回 HTTP 400 或 422（由 `_rejects_cache_salt` 识别），
+工具会打印警告并自动回退到不带 `cache_salt` 重试——此时首个或重复的正式请求可能命中前缀缓存，需要在报告中注明。
+若实验目标本身是冷启动，必须另建 startup 实验，而不是复用这套稳定态流程。
 
-正式 duration 的终点在 v0.33.0 也有变化：主 workload 的所有请求完成后先计算
-`benchmark_duration`，**然后**才停止 probe 任务（见 10.13.4）。此前先等 probe 退出再计时，会把最后一个
-probe 间隔算进主 workload 的吞吐分母。
+若同时开启后台 probe，其停止时机与避免污染 `benchmark_duration` 的细节见 10.13.4。
+
+[源码] `vllm/benchmarks/serve.py` - `benchmark`、`_with_unique_cache_salt`、`_rejects_cache_salt`
+
+[测试] `tests/benchmarks/test_serve_cli.py` - `test_bench_serve`、`test_bench_serve_chat`、`test_bench_serve_warmups_do_not_prime_prefix_cache`
 
 ### 10.7.2 request rate 与 max concurrency 控制不同维度
 
-> **本节先看：** 下面先给出“request rate 与 max concurrency 控制不同维度”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+新人最常把 `--request-rate` 和 `--max-concurrency` 当成同一个“压测强度”旋钮，其实它们卡在不同的位置：
 
 - `request_rate` 决定 load generator 产生请求的速度。
 - `max_concurrency` 是客户端连接/任务信号量上限。
@@ -581,7 +588,7 @@ flowchart LR
     P --> D[Decode stream]
 ```
 
-> **读图方法：** 这是“request rate 与 max concurrency 控制不同维度”的流程图。先从左向右只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 从左到右注意两处排队框：左侧 `Client semaphore queue` 在客户端，由 `max_concurrency` 触发；右侧 `Server Scheduler queue` 才在 vLLM 服务端。如果左侧积压严重，服务端看起来会“很轻松”。
 
 因此 max concurrency 太低时，服务器看起来 TTFT 很好，但大量压力被挡在客户端。必须同时
 报告 client queue time，否则会误判服务容量。
@@ -599,7 +606,7 @@ $$
 **白话：**请求之间的间隔是随机的。Gamma 分布有两个旋钮：先把平均间隔固定成 $1/\lambda$（保证平均每秒来 $\lambda$ 个请求），
 再用 $b$ 决定间隔忽长忽短的程度，$b$ 越小，间隔越不均匀，请求越“成团”。
 
-**其中：**$b$ 是本节的局部字母（无单位的正数），不是字节数 $b_{\mathrm{elem}}$，也不是第 9 章的偏置 $b_i$；
+**其中：**$b$ 是本节的局部字母（无单位的正数），不是字节数 $b_{\mathrm{elem}}$，也不是第 09 章的偏置 $b_i$；
 $\text{shape}$、$\text{scale}$ 是 Gamma 分布的形状参数与尺度参数，对应源码 `np.random.gamma(shape=burstiness, scale=...)`。
 
 - $b<1$ 更 bursty；
@@ -629,9 +636,7 @@ $\text{shape}$、$\text{scale}$ 是 Gamma 分布的形状参数与尺度参数�
 严格地说，这使最终间隔不再是相互独立的指数样本；“Poisson”描述原始采样方式，
 不是归一化后有限序列的精确概率性质。
 
-**核对：**`vllm/benchmarks/serve.py` 的 `get_request`：`assert burstiness > 0`（`:468`）；`request_rate` 为无穷时 delay 取 0（`:497`）；
-`burstiness` 为无穷时 delay 取 `1.0 / current_request_rate`（`:499-502`）；其余情况 `theta = 1.0 / (current_request_rate * burstiness)`（`:504`，即上面的 scale）
-并 `np.random.gamma(shape=burstiness, scale=theta)`（`:508`）；间隔累加成累计 delay（`:511-512`）；固定速率时 `target_total_delay_s = total_requests / request_rate` 并整体缩放（`:524-526`）。
+**核对：**`vllm/benchmarks/serve.py` 的 `get_request` 先检查 `assert burstiness > 0`，随后在 `request_rate` 为无穷时将 delay 设为 0，`burstiness` 为无穷时取 `1.0 / current_request_rate`，其余情况取 `theta = 1.0 / (current_request_rate * burstiness)`（即上面的 scale）并调用 `np.random.gamma(shape=burstiness, scale=theta)`；将间隔累加成累计 delay 后，固定速率模式下按 `target_total_delay_s = total_requests / request_rate` 整体缩放。
 
 [源码] `vllm/benchmarks/serve.py` - `get_request`、`calculate_metrics`
 
@@ -644,23 +649,21 @@ flowchart TB
     R -->|infinite| A[All requests immediately available]
 ```
 
-> **读图方法：** 阅读“到达过程”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从上向下建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 从上到下看两个开关的优先级：如果 `request_rate` 为无穷大，直接走最右分支一次性发出全部请求；只有速率有限时，`burstiness` 才把间隔分成“成团突发（< 1）”“泊松到达（= 1）”“近似均匀（很大）”三种模式。
 
 ### 10.7.4 ramp-up 和 trace replay
 
-`bench serve` 可以线性或指数提升 RPS，也可以使用 dataset 中的 timestamps 进行 self-timed
-trace replay。前者用于寻找饱和点，后者用于重放真实业务形状。若 trace timestamp 单位错误，
-负载会相差几个数量级，因此实验记录必须包含转换 multiplier。
+`bench serve` 既可以通过 `--ramp-up-strategy`（`linear` 或 `exponential`）从起始 RPS 逐步爬坡到目标 RPS 来寻找饱和拐点，也可以借助 `--dataset-name timed_trace` 使用 trace 中的时间戳做 self-timed 重放来还原真实业务波形。使用 `TimedTrace` 时注意两条边界：它发送预分词后的 token IDs，因此只支持 `vllm` 或 `openai` 补全端点，且默认开启 `--self-timed` 与 `ignore_eos=True`；另外若 trace 时间戳单位与 `--timed-trace-sec-multiplier` 不匹配，负载会偏差几个数量级，实验记录里必须一并写清。
 
 ---
 
 ## 10.8 workload 是实验的一部分，不是输入附件
 
-> **本节先看：** 本节要回答：**workload 是实验的一部分，不是输入附件**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+换一组输入输出长度分布，原本“更快”的参数可能立刻变慢。本节说明如何挑选数据集、对齐 tokenizer，以及为什么 prefix cache 实验必须显式构造重复。
 
 ### 10.8.1 长度分布决定 prefill/decode 比例
 
-> **本节先看：** 下面先用表格整理“长度分布决定 prefill/decode 比例”。先横向比较每一列解决的问题和适用边界，再把具体名称映射到源码。
+不同的输入输出比例会把系统压力推向完全不同的组件；先按业务形态对照下表，再决定要盯哪类指标：
 
 | workload | 主要压力 | 容易暴露的问题 |
 |---|---|---|
@@ -675,36 +678,27 @@ trace replay。前者用于寻找饱和点，后者用于重放真实业务形�
 
 ### 10.8.2 random dataset 的用途与风险
 
-Random tokens 适合严格控制 token 长度，不受文本 tokenizer 内容影响；但它不能代表真实
-prefix 重复、停止条件、chat template、语言分布和 structured output。因此它适合机制隔离，
-不适合作为唯一容量结论。
+`RandomDataset` 适合严格控制 token 长度，不受文本内容影响；在 OpenAI 兼容端点上，`bench serve` 还会为 `random` / `random-mm` 自动设置 `ignore_eos=True`，避免提前生成结束符缩短输出。但要注意两点：第一，random tokens 不能代表真实 prefix 重复、chat template、语言分布和 structured output，只适合机制隔离，不适合作为唯一容量结论；第二，`bench serve` 默认不再强制 `temperature=0`，采样参数由服务端和模型默认配置决定，如果需要确定性贪婪采样必须显式传 `--temperature=0`。
 
 ### 10.8.3 ShareGPT 与真实 trace
 
-真实对话数据提供自然长度与语义，但仍需记录：
+真实对话数据（如 `ShareGPTDataset`）提供自然长度与语义，但仍需记录：
 
 - dataset revision 和抽样 seed；
 - chat template 与 special tokens；
 - 是否使用原回答长度作为 expected output；
 - 过滤过长/过短样本的规则；
-- sampling 是否 `ignore_eos`。
+- sampling 参数与是否 `ignore_eos`。
 
 真实生产 trace 更接近业务，但需脱敏并明确 timestamp、取消请求、重试和多轮 session 的处理。
 
 ### 10.8.4 tokenizer 必须对齐
 
-客户端认为 prompt 长 512 tokens，而服务端 tokenizer 得到 540，会同时污染长度分组、吞吐
-分子和 max model len 判断。当前 serve benchmark 会尝试通过 `/tokenize` 检测并对齐 prompts，
-但 endpoint 不可用时会跳过。v0.33.0 起跳过时的警告会区分原因：连接失败（`base_url` 不可达）、
-HTTP 404（服务没有 `/tokenize` 路由，**或者**它不服务名为 `model_id` 的模型，可用 `GET /v1/models` 核对）、
-其他 HTTP 状态码，以及其他异常（`vllm/benchmarks/serve.py:_align_prompts_to_server_tokenizer`，
-[bafb26366](https://github.com/vllm-project/vllm/commit/bafb26366)，
-[#59888](https://github.com/vllm-project/vllm/pull/59888)）。看到任何一条，都说明本次没有做 tokenizer 对齐。
-最终报告仍应保存服务端实际 usage。
+客户端认为 prompt 长 512 tokens，而服务端 tokenizer 得到 540，会同时污染长度分组、吞吐分子和 `max_model_len` 判断。在使用 `random` 或 `prefix_repetition` 数据集时，`bench serve` 会通过 `_align_prompts_to_server_tokenizer`（`vllm/benchmarks/serve.py`）调用服务端 `/tokenize` 检测长度偏差，并在不一致时借助 `/detokenize` 截断重对齐。如果探测失败并跳过，警告会区分原因：连接失败（`base_url` 不可达）、HTTP 404（服务端没有 `/tokenize` 路由，或未服务名为 `model_id` 的模型，可用 `GET /v1/models` 核对）、其他 HTTP 状态码与其他异常。看到任何一条警告，都说明本次没有做 tokenizer 对齐；最终报告仍应保存服务端实际 usage。
 
 ### 10.8.5 cache 实验必须显式构造重复
 
-测 prefix caching 时至少控制：
+测 prefix caching 时（例如使用 `PrefixRepetitionRandomDataset`）至少控制：
 
 - 公共 prefix 长度；
 - prefix 数量与每个 prefix 重复次数；
@@ -715,15 +709,19 @@ HTTP 404（服务没有 `/tokenize` 路由，**或者**它不服务名为 `model
 
 否则“打开 cache 后更快”可能只是在 treatment 中碰巧重复更多 prompts。
 
+[源码] `vllm/benchmarks/datasets/datasets.py` - `SampleRequest`、`RandomDataset`、`ShareGPTDataset`、`TimedTrace`、`PrefixRepetitionRandomDataset`、`get_samples`
+
+[源码] `vllm/benchmarks/serve.py` - `_align_prompts_to_server_tokenizer`、`main_async`
+
 ---
 
 ## 10.9 冷启动、warmup 与稳定态
 
-> **本节先看：** 本节要回答：**冷启动、warmup 与稳定态**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+第一次发请求慢了十秒，往往不是推理本身慢，而是把模型加载、编译和图捕获算进了平均值。本节帮你把启动开销和稳定态服务彻底拆开。
 
 ### 10.9.1 一次启动包含多种一次性成本
 
-> **本节先看：** 这一小节先用图建立“一次启动包含多种一次性成本”的整体路径。先找输入、关键状态和输出，再阅读图后的源码解释，不必一开始记住全部节点。
+服务拉起到进入稳定态，会按顺序经历下面几类一次性成本：
 
 ```mermaid
 flowchart TD
@@ -735,23 +733,18 @@ flowchart TD
     F --> T[Steady state]
 ```
 
-> **读图方法：** 这张图用于压缩“一次启动包含多种一次性成本”的整体关系。先从上向下找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 从上到下把启动链分成两段：前四步（模型加载、KV 显存探测、编译、图捕获）属于服务启动期，后两步才开始服务真实请求。只有跨过 `First real requests` 进入 `Steady state` 后，采样结果才代表稳态性能。
 
-把第一请求和第 1000 个请求放在同一个平均值里，会同时测到部署冷启动与稳定态服务，通常
-无法解释。
+把第一请求和第 1000 个请求放在同一个平均值里，会同时测到部署冷启动与稳定态服务，通常无法解释。
 
-其中“KV memory profiling”这一步在 v0.33.0 多了一个前置动作：`Worker.init_device`（`vllm/v1/worker/gpu_worker.py:453`）在拍内存快照之前先用一次
-`torch.mm` 和一次带 bias 的 `torch.nn.functional.linear` 创建 cuBLAS/cuBLASLt handle
-（`vllm/v1/worker/gpu_worker.py` 中的注释：这些 handle 由 CUDA 直接分配显存，torch 看不见也无法回收缓存来满足它，
-profiling 若把 torch 缓存撑满，首次 cuBLAS 调用就会失败；先创建则让它们与 NCCL buffer 一样计入基线）
-（[9cede34a6](https://github.com/vllm-project/vllm/commit/9cede34a6)，
-[#61044](https://github.com/vllm-project/vllm/pull/61044)）。
-做跨版本对比时，启动日志里的可用 KV 显存应连同 commit 一起记录，不要假设与旧版逐字节相同。
+在“KV memory profiling”拍显存基线快照之前，`Worker.init_device`（`vllm/v1/worker/gpu_worker.py`）不仅会先初始化 NCCL 通信缓冲区，还会各执行一次 `torch.mm` 与带 bias 的 `torch.nn.functional.linear` 来预先创建 cuBLAS / cuBLASLt handle。原因是这些 handle 由 CUDA 直接分配显存，PyTorch 缓存分配器既看不到也无法代为回收；提前创建可以把它们计入基线显存，防止 profiling 撑满 PyTorch 缓存后首次线性层调用 OOM。因此跨版本或跨环境对比启动日志里的可用 KV 显存时，应连同 commit 与 CUDA/PyTorch 版本一起记录。
+
+[源码] `vllm/v1/worker/gpu_worker.py` - `Worker.init_device`
 
 ### 10.9.2 warmup 应覆盖会出现的 shape
 
 只 warmup 一个小 batch，不保证大 batch、不同 LoRA、不同 attention mode 或 graph capture
-size 已经就绪。第 8 章说明 compile range 与 CUDA Graph descriptor 都与 shape/mode 有关。
+size 已经就绪。第 08 章说明 compile range 与 CUDA Graph descriptor 都与 shape/mode 有关。
 实验应记录 warmup workload 是否覆盖正式 workload 的关键 bucket。
 
 ### 10.9.3 cache 状态也属于实验状态
@@ -767,16 +760,16 @@ size 已经就绪。第 8 章说明 compile range 与 CUDA Graph descriptor 都�
 
 ### 10.9.4 两类结果都值得报告，但不能混合
 
-> **本节先看：** 下面先给出“两类结果都值得报告，但不能混合”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+无论是上线前压测还是版本回归，都建议把启动实验与稳态实验拆成两份独立报告：
 
-- **Startup experiment**：process start 到 ready、first request TTFT、首次 compile/capture。
-- **Steady-state experiment**：完成指定 warmup 后，再开启独立计时窗口。
+- **Startup experiment**：测量 process start 到 ready、first request TTFT、首次 compile/capture；可直接使用内置的 `vllm bench startup`（`vllm/benchmarks/startup.py`）分别测冷启动与热启动。
+- **Steady-state experiment**：完成指定 warmup 并确认缓存状态后，再开启独立计时窗口。
 
 ---
 
 ## 10.10 可重复实验的最小合同
 
-> **本节先看：** 本节要回答：**可重复实验的最小合同**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+如果换一天重跑结果对不上，再漂亮的提速数字也无法合入生产。这一节给出可复现实验的四条底线：固定环境、固定负载、单变量改动、交替重复并量化噪声。
 
 ### 10.10.1 固定环境
 
@@ -790,15 +783,11 @@ size 已经就绪。第 8 章说明 compile range 与 CUDA Graph descriptor 都�
 - container image 或依赖 lock；
 - power/clock policy 与同机干扰任务。
 
-记录环境时还要写明 `ParallelConfig.numa_bind` 的取值（`vllm/config/parallel.py:350`，字段说明紧随其后；
-[4d95f222e6](https://github.com/vllm-project/vllm/commit/4d95f222e68bd43acbdfdffad6d46eea70146dcc)（[#61258](https://github.com/vllm-project/vllm/pull/61258)）把它的默认值从 `False` 改成 `None`（best-effort 自动绑定））。
-默认 `None` 是 best-effort 自动绑定：只有环境支持时才绑定（多个 NUMA 节点、安装了 `numactl`、CPU 亲和性不受限、默认 NUMA 内存策略、`spawn` 启动方式配合 mp/uni executor 与 mp DP），
-并且只是“优先用 GPU 本地内存、允许跨节点分配”的软偏好；显式 `True` 是严格绑定，缺少 `numactl` 或探测不到 GPU 到 NUMA 的拓扑时直接启动失败；`False` 关闭绑定。
-只写“NUMA 拓扑”而不写该开关的取值，就无法复现 Worker 子进程是否被绑核。
+记录 CPU/NUMA 环境时，还应写明 `ParallelConfig.numa_bind`（`vllm/config/parallel.py`）及 `numa_bind_nodes` / `numa_bind_cpus` 的取值（默认值 `None` 的 best-effort 自动绑定与 `True`/`False` 的差异见第 09 章 9.3.1）。只记录硬件 NUMA 拓扑而不写清该开关，就无法复现 Worker 子进程是否绑核。
 
 ### 10.10.2 固定 workload
 
-> **本节先看：** 下面先给出“固定 workload”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+除了环境，输入侧的所有可控变量同样必须冻结并记录：
 
 - 完整 dataset 或可重建的 seed；
 - 每个请求的 prompt/output 长度；
@@ -815,11 +804,11 @@ size 已经就绪。第 8 章说明 compile range 与 CUDA Graph descriptor 都�
 
 ### 10.10.4 多次重复与运行顺序
 
-至少关注：
+单次跑分很容易被温控降频或后台任务带偏，比较 baseline 与 treatment 时至少关注：
 
 - 重复次数；
 - mean、median、p95/p99；
-- 标准差或 coefficient of variation；
+- 标准差或 coefficient of variation（CV）；
 - baseline/treatment 交替顺序，避免温度和背景负载随时间单向漂移；
 - 每次 run 是否重启服务和清 cache。
 
@@ -832,7 +821,7 @@ flowchart LR
     B3 --> T3[Treatment 3]
 ```
 
-> **读图方法：** 这是“多次重复与运行顺序”的流程图。先从左向右只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 按从左到右的顺序交替执行 Baseline 与 Treatment（B1 → T1 → B2 → T2 → B3 → T3），而不是把三次 Baseline 连续跑完再跑三次 Treatment，防止温控或集群抖动单向偏袒后半段。
 
 若 treatment 收益 2%，但 baseline 自身 CV 是 5%，目前证据不足以宣称稳定优化。
 
@@ -844,13 +833,13 @@ flowchart LR
 平方和是 $4+4+0+25+25=58$；除以 $5-1=4$ 得方差 $14.5$，开方得标准差约 $3.81$ token/s；$\mathrm{CV}\approx3.81\div100=3.8\%$。
 这组数据里，一次重复就可以相差 4% 左右，所以 2% 的差异落在自然波动之内。
 
-**核对：**`examples/ch10_benchmark_reasoning.py` 的 `ExperimentRun.throughput_cv`（`:238`）用 `statistics.stdev`（除以次数减 1）除以均值，与上面的算法一致。
+**核对：**`examples/ch10_benchmark_reasoning.py` 的 `ExperimentRun.throughput_cv` 用 `statistics.stdev`（除以次数减 1）除以均值，与上面的算法一致。
 
 ---
 
 ## 10.11 客户端 metrics 与 vLLM 内部 metrics 对齐
 
-> **本节先看：** 本节要回答：**客户端 metrics 与 vLLM 内部 metrics 对齐**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+客户端只能看到“发出请求”到“收到字节”这段黑盒耗时；要知道慢在排队、prefill、decode 还是网络传输，必须把客户端结果和 vLLM 内部的请求时间戳、Prometheus 指标以及 GPU 迭代计时对齐起来看。
 
 ### 10.11.1 内部请求时间拆分
 
@@ -892,13 +881,11 @@ flowchart TB
     end
 ```
 
-> **读图方法：** 先看实线主链：入队、第一次被调度、首 token、末 token 四个时间戳，相邻两个之间的边就是排队、prefill、decode 三段；
-> 再看右侧虚线：inference 不是第四段，而是 prefill 与 decode 两段连起来的总长，它不含排队。最上面的 `arrival_time` 来自 frontend 的 wall-clock，
-> 和下面框内的 monotonic 时间戳不在同一个时钟上，所以虚线旁写着不能相减。
+> **读图方法：** 先看实线主链：入队、第一次被调度、首 token、末 token 四个时间戳，相邻两个之间的边就是排队、prefill、decode 三段；再看右侧虚线：inference 不是第四段，而是 prefill 与 decode 两段连起来的总长，它不含排队。最上面的 `arrival_time` 来自 frontend 的 wall-clock，和下面框内的 monotonic 时间戳不在同一个时钟上，所以虚线旁写着不能相减。
 
-**怎么算出来：**每一段都是两个相邻时间戳之差，源码在请求结束时依次计算（`vllm/v1/metrics/stats.py` 的 `update_from_finished_request`）：
-`queued_time = scheduled_ts - queued_ts`（`:601`）、`prefill_time = first_token_ts - scheduled_ts`（`:605`）、`decode_time = last_token_ts - first_token_ts`（`:609`）、
-`inference_time = last_token_ts - scheduled_ts`（`:613`）。因为 $t_{\mathrm{token},\mathrm{last}}-t_{\mathrm{scheduled},\mathrm{first}}=(t_{\mathrm{token},\mathrm{first}}-t_{\mathrm{scheduled},\mathrm{first}})+(t_{\mathrm{token},\mathrm{last}}-t_{\mathrm{token},\mathrm{first}})$
+**怎么算出来：**每一段都是两个相邻时间戳之差，源码在请求结束时由 `IterationStats.update_from_finished_request`（`vllm/v1/metrics/stats.py`）依次计算：
+`queued_time = scheduled_ts - queued_ts`、`prefill_time = first_token_ts - scheduled_ts`、`decode_time = last_token_ts - first_token_ts`、
+`inference_time = last_token_ts - scheduled_ts`。因为 $t_{\mathrm{token},\mathrm{last}}-t_{\mathrm{scheduled},\mathrm{first}}=(t_{\mathrm{token},\mathrm{first}}-t_{\mathrm{scheduled},\mathrm{first}})+(t_{\mathrm{token},\mathrm{last}}-t_{\mathrm{token},\mathrm{first}})$
 （中间的 $t_{\mathrm{token},\mathrm{first}}$ 抵消），所以 $\Delta t_{\mathrm{inference}}=\Delta t_{\mathrm{prefill}}+\Delta t_{\mathrm{decode}}$。
 
 取教学数字（秒，EngineCore 单调时钟读数，不是实测）：$t_{\mathrm{queued},\mathrm{first}}=10.00$，$t_{\mathrm{scheduled},\mathrm{first}}=10.12$，
@@ -910,56 +897,53 @@ $t_{\mathrm{token},\mathrm{first}}=10.30$，$t_{\mathrm{token},\mathrm{last}}=11
 - $\Delta t_{\mathrm{inference}}=11.10-10.12=0.98$ 秒，等于 $0.18+0.80$。
 
 若这个请求共输出 $N_{\mathrm{out}}=17$ 个 token，源码的 `mean_time_per_output_token` 是 $\Delta t_{\mathrm{decode}}\div(N_{\mathrm{out}}-1)=0.80\div16=0.05$ 秒/token
-（`stats.py:616-619`，同样不计 prefill 产出的首 token），与客户端 TPOT 的分母同形，只是分子换成服务端的 $\Delta t_{\mathrm{decode}}$。
+（同样不计 prefill 产出的首 token），与客户端 TPOT 的分母同形，只是分子换成服务端的 $\Delta t_{\mathrm{decode}}$。
 
 单位检查：四个量都是同一个单调时钟上两个读数之差，读数以秒计，所以都是秒；$0.18+0.80=0.98$ 单位一致；再除以 token 数才变成秒/token。
 
-**核对：**`stats.py:577-582`：QUEUED 事件写 `queued_ts`，SCHEDULED 事件只在 `scheduled_ts == 0.0` 时写入（“ignore preemptions”，所以是第一次）；
-`stats.py:557` 在 prefill 阶段把 `first_token_ts` 设为该次输出的 EngineCore 时间戳，`:562` 每次输出更新 `last_token_ts`。
-普通请求只在 `Scheduler.add_request` 记一次 QUEUED（`vllm/v1/core/sched/scheduler.py:3020`），被抢占时只记 PREEMPTED（`:1815`）不再记 QUEUED，所以 $t_{\mathrm{queued},\mathrm{first}}$ 就是这唯一一次；
-流式输入会话在更新时会再记一次 QUEUED（`:1899`），那条路径上 `queued_ts` 取最近一次，不在本节讨论范围内。
+**核对：**在 `vllm/v1/metrics/stats.py` 中，`IterationStats.update_from_events` 收到 `QUEUED` 事件时写入 `queued_ts`，收到 `SCHEDULED` 事件时仅在 `scheduled_ts == 0.0` 时写入（`ignore preemptions`，即取首次调度）；`IterationStats.update_from_output` 在 prefill 阶段把 `first_token_ts` 设为该次输出的 EngineCore 时间戳，并在每次输出更新 `last_token_ts`。普通请求只在 `Scheduler.add_request`（`vllm/v1/core/sched/scheduler.py`）记一次 `QUEUED`，被抢占时只记 `PREEMPTED` 不再记 `QUEUED`，所以 $t_{\mathrm{queued},\mathrm{first}}$ 就是这唯一一次；流式输入会话更新时会再次记录 `QUEUED`，那条路径上 `queued_ts` 取最近一次，不在本节讨论范围内。
 
 这些差值的起止点需来自同一时钟；不要用 wall-clock 的 arrival time 去减 monotonic
 的 scheduled 时间。按同一请求计算完整区间后再汇总，不能用 E2EL p99 减去各阶段
 p99 推导网络延迟，因为几个 p99 可能来自不同请求。
 
-这些内部 token 时间也不是 CUDA kernel 的完成时间。`IterationStats` 使用传入的
-EngineCore 输出时间戳记录 first/last token，前端 TTFT 又使用当前输出处理迭代的时间。
-要测 GPU 内核，应另用 CUDA events 或 profiler；不能把内部请求指标当作设备计时。
+还要注意：这些请求级内部时间戳并不是 CUDA kernel 的完成时间。`IterationStats` 使用 EngineCore 输出时间戳记录 first/last token，前端 TTFT 又使用当前输出处理迭代的 wall-clock。想低开销观察 GPU 每步执行时间，请看 10.11.6 的非阻塞 CUDA event 迭代计时；想拆到单个算子，再使用 10.15 的 profiler。
 
-此外，`IterationStats.__init__` 在 v0.33.0 起把 `envs.VLLM_COMPUTE_NANS_IN_LOGITS` 读一次存成实例字段
-`compute_nans_in_logits`（`vllm/v1/metrics/stats.py:482`），`update_from_output` 每个请求每步只读这个字段：
-在从不启用 envs 缓存的进程（API server）里，每次访问 `envs` 属性都会重新读环境变量，这是一次纯 CPU 开销优化，
-不改变 NaN 检测语义（[6fe7401fa](https://github.com/vllm-project/vllm/commit/6fe7401fa)，
-[#61710](https://github.com/vllm-project/vllm/pull/61710)）。
-
-[源码] `vllm/v1/metrics/stats.py` - `IterationStats.update_from_output`、`update_from_finished_request`
+[源码] `vllm/v1/metrics/stats.py` - `SchedulerStats`、`RequestStateStats`、`FinishedRequestStats`、`PromptTokenStats`、`IterationStats`、`IterationStats.update_from_output`、`IterationStats.update_from_finished_request`
 
 ### 10.11.2 Prometheus 关键指标
 
-> **本节先看：** 下面先用表格整理“Prometheus 关键指标”。先横向比较每一列解决的问题和适用边界，再把具体名称映射到源码。
+把下面这组核心指标接入看板或在压测前后抓取 `/metrics` 差值，就能把大多数排队、KV 和缓存问题先分流清楚：
 
 | 指标 | 类型/语义 | 用途 |
 |---|---|---|
 | `vllm:num_requests_running` | gauge | 当前活跃请求 |
-| `vllm:num_requests_waiting` | gauge | Scheduler queue 压力 |
+| `vllm:num_requests_waiting` | gauge | Scheduler 队列总等待数 |
+| `vllm:num_requests_waiting_by_reason` | labeled gauge | 拆分 `capacity`（缺调度容量）与 `deferred`（LoRA/KV 传输等暂缓） |
+| `vllm:num_requests_kv_fetch_by_stage` | labeled gauge（仅 KV consumer 注册） | 按 `waiting_to_start`、`in_progress`、`completed_waiting` 区分异步 KV 取回阶段 |
 | `vllm:kv_cache_usage_perc` | gauge，0–1 的占用比例 | KV 池内 block 压力，不是进程显存百分数 |
-| `vllm:num_preemptions_total` | counter | KV/调度压力结果 |
+| `vllm:num_preemptions_total` | counter | KV/调度压力引发的累计抢占次数 |
+| `vllm:admission_rejections_total` | labeled counter | 前端队列准入上限触发的拒绝次数 |
 | `vllm:prompt_tokens_total` | counter | prompt token 总量 |
-| `vllm:prompt_tokens_by_source_total` | labeled counter | 本地计算、cache hit、external KV |
+| `vllm:prompt_tokens_by_source_total` | labeled counter | 按 `local_compute`、`local_cache_hit`、`external_kv_transfer` 拆分 |
+| `vllm:prompt_tokens_cached_by_source_total` | labeled counter | 准入时按 `device`、`host`、`p2p`、`disk`、`external_unspecified` 统计缓存命中来源 |
 | `vllm:generation_tokens_total` | counter | generation token 总量 |
 | `vllm:time_to_first_token_seconds` | histogram | 内部 TTFT |
 | `vllm:inter_token_latency_seconds` | histogram | 内部 ITL |
+| `vllm:request_time_per_output_token_seconds` | histogram | 内部每请求 TPOT |
 | `vllm:e2e_request_latency_seconds` | histogram | 内部 E2E |
-| `vllm:request_queue_time_seconds` | histogram | WAITING 时间 |
+| `vllm:request_queue_time_seconds` | histogram | WAITING 排队时间 |
 | `vllm:request_prefill_time_seconds` | histogram | prefill 区间 |
 | `vllm:request_decode_time_seconds` | histogram | decode 区间 |
+| `vllm:request_inference_time_seconds` | histogram | 首次调度到末 token 的总推理区间 |
 
-表中的 counter 使用 `/metrics` 导出样本名，带 `_total`；源码构造 `Counter` 时可不写
-该后缀。histogram 表中列的是家族名，实际查询常用 `_bucket`、`_sum`、`_count`。
-例如 `kv_cache_usage_perc=0.8` 表示池内约 80% 可分配 block 正被引用，不是 0.8%。
+表中的 counter 使用 `/metrics` 导出样本名，带 `_total`；源码构造 `Counter` 时可不写该后缀。histogram 表中列的是家族名，实际查询常用 `_bucket`、`_sum`、`_count`。例如 `kv_cache_usage_perc=0.8` 表示池内约 80% 可分配 block 正被引用，不是 0.8%。
 
-[源码] `vllm/v1/metrics/loggers.py` - `PrometheusStatLogger.__init__`
+在多级缓存或 PD 分离（disaggregated prefill/decode）部署中，**不要把所有“缓存命中”都当作本地 HBM 复用**：`vllm:prompt_tokens_cached_by_source_total` 在准入时区分了本地 HBM（`device`）、主机内存（`host`）、磁盘（`disk`）、跨实例直传（`p2p`）和未标注外部存储（`external_unspecified`）；而配置为 KV consumer 时注册的 `vllm:num_requests_kv_fetch_by_stage` 可以区分请求到底卡在等待启动取回、正在传输，还是取回完成仍在等调度。它们帮助定位等待来源，但本身不自动证明缓存带来端到端收益。
+
+[源码] `vllm/v1/metrics/loggers.py` - `LoggingStatLogger`、`PrometheusStatLogger`、`StatLoggerManager`
+
+[源码] `vllm/v1/metrics/cache_hit_source.py` - `CacheHitSource`
 
 [设计] `docs/design/metrics.md` - 指标类型与导出名称
 
@@ -974,21 +958,16 @@ prompt throughput 可能下降，同时业务输入吞吐上升，这并不矛�
 
 ### 10.11.4 多进程 Prometheus 目录要清理
 
-若用户自行设置 `PROMETHEUS_MULTIPROC_DIR`，当前代码会警告每次 vLLM run 之间必须清空；
-残留 shard 文件可能让 counter/gauge 不准确。把旧 metrics 当成新 run 数据，会直接破坏 A/B。
+若用户自行设置 `PROMETHEUS_MULTIPROC_DIR`，`setup_multiprocess_prometheus`（`vllm/v1/metrics/prometheus.py`）会警告每次 vLLM run 之间必须清空；残留 shard 文件可能让 counter/gauge 不准确。把旧 metrics 当成新 run 数据，会直接破坏 A/B。
 
-### 10.11.5 bench serve 结果里的服务端耗时
+[源码] `vllm/v1/metrics/prometheus.py` - `setup_multiprocess_prometheus`、`get_prometheus_registry`、`shutdown_prometheus`
 
-v0.33.0 的 `bench serve` 可以把服务端自己测的两段耗时随请求一起写进结果，用来和客户端 TTFT 对账
-（[ae43d045c](https://github.com/vllm-project/vllm/commit/ae43d045c)，
-[#55809](https://github.com/vllm-project/vllm/pull/55809)）。前提有三个：服务以
-`--enable-per-request-metrics` 启动；流式请求带 usage（`stream_options.include_usage=true` 或服务端强制包含 usage）；
-`n=1`。满足时，最后一条 usage chunk 的 `metrics` 字段携带 `queue_time_ms` 与 `time_to_first_token_ms`，
-客户端适配器把它们除以 1000，存为 `RequestFuncOutput.server_queue_time` 与 `server_ttft`（秒）。
+### 10.11.5 `bench serve` 结果里的服务端耗时
+
+为了让压测客户端能和服务端逐请求对账，`bench serve` 可以把服务端随响应返回的两段内部耗时一并写入结果。前提有三个：服务以 `--enable-per-request-metrics` 启动；流式请求包含 usage（`stream_options.include_usage=true` 或服务端强制包含 usage）；`n=1`。满足时，最后一条 usage chunk 的 `metrics` 字段会携带由 `build_per_request_timing_metrics`（`vllm/entrypoints/generate/base/serving.py`）生成的逐请求计时（服务端结构还包含 `time_to_first_content_token_ms`、`generation_time_ms`、`mean_itl_ms` 和 `tokens_per_second`），客户端适配器 `_update_server_metrics` 会从中取出 `queue_time_ms` 与 `time_to_first_token_ms` 除以 1000，存为 `RequestFuncOutput.server_queue_time` 与 `server_ttft`（秒）。
 
 要点是**口径不同于客户端 TTFT**：服务端的 `queue_time_ms` 是 `scheduled_ts - queued_ts`（即 10.11.1 的 $\Delta t_{\mathrm{queue}}$，毫秒），
-`time_to_first_token_ms` 是 `first_token_ts - scheduled_ts`（即 $\Delta t_{\mathrm{prefill}}$，毫秒；`vllm/entrypoints/generate/base/serving.py` 的
-`build_per_request_timing_metrics`，`:73`、`:67`）。后者只覆盖“从首次被调度到首 token”，不含排队、渲染、网络和客户端 semaphore 等待。
+`time_to_first_token_ms` 是 `first_token_ts - scheduled_ts`（即 $\Delta t_{\mathrm{prefill}}$，毫秒）。后者只覆盖“从首次被调度到首 token”，不含排队、渲染、网络和客户端 semaphore 等待。
 客户端 TTFT 与它相减得到的是“排队 + 渲染 + 传输 + 客户端”的合计，不能直接当作网络延迟（参见 10.11.1 关于同一时钟的约束）。
 
 ```mermaid
@@ -1009,8 +988,7 @@ sequenceDiagram
     Note over C,E: client TTFT = t_first - t_send
 ```
 
-> **读图方法：** 先只看三条竖线上的事件顺序：客户端发出请求、frontend 渲染并交给 EngineCore、EngineCore 内部依次盖入队、被调度、首 token 三个戳，最后首个输出沿原路回到客户端。
-> 再看右下三个注释：服务端两段（排队、首次调度到首 token）只占中间一部分，客户端 TTFT 则横跨全部三条线，两者的差就是图中没有被服务端戳覆盖的部分。
+> **读图方法：** 先只看三条竖线上的事件顺序：客户端发出请求、frontend 渲染并交给 EngineCore、EngineCore 内部依次盖入队、被调度、首 token 三个戳，最后首个输出沿原路回到客户端。再看右下三个注释：服务端两段（排队、首次调度到首 token）只占中间一部分，客户端 TTFT 则横跨全部三条线，两者的差就是图中没有被服务端戳覆盖的部分。
 
 **白话：**同一个请求，客户端从“发出”量到“收到首个输出”，服务端只量了自己内部的两段，两者相减能看出“服务端之外”或“服务端排队之外”花了多少。
 
@@ -1020,13 +998,9 @@ sequenceDiagram
 取教学数字：客户端 $\mathrm{TTFT}=0.50$ 秒，服务端 `queue_time_ms`=120、`time_to_first_token_ms`=180，即 $\Delta t_{\mathrm{queue}}=120\div1000=0.12$ 秒、$\Delta t_{\mathrm{prefill}}=180\div1000=0.18$ 秒。
 相减得 $0.50-0.18=0.32$ 秒；其中 $0.12$ 秒是服务端排队，剩下 $0.32-0.12=0.20$ 秒才是渲染、传输和客户端处理的合计，所以不能把 $0.32$ 秒当作网络延迟。单位检查：字段是毫秒，先除以 1000 换成秒（$120\div1000=0.12$），再与以秒计的 $\mathrm{TTFT}$ 相减；毫秒和秒不能直接相减。
 
-**核对：**`build_per_request_timing_metrics` 里 `time_to_first_token_ms = (first_token_ts - scheduled_ts) * 1000`（`serving.py:67`）、`queue_time_ms = (scheduled_ts - queued_ts) * 1000`（`:73`）；
-客户端适配器 `_update_server_metrics` 取这两个字段并除以 1000（`vllm/benchmarks/lib/endpoint_request_func.py:124-125`）。
+**核对：**`vllm/entrypoints/generate/base/serving.py` 的 `build_per_request_timing_metrics` 按 `(first_token_ts - scheduled_ts) * 1000` 计算 `time_to_first_token_ms`、按 `(scheduled_ts - queued_ts) * 1000` 计算 `queue_time_ms`；客户端适配器 `_update_server_metrics`（`vllm/benchmarks/lib/endpoint_request_func.py`）取出这两个字段并除以 1000。
 
-结果 JSON 里新增 `server_queue_times` 与 `server_ttfts` 两个逐请求列表；只有当至少一个请求带回了这些值时才出现
-（`_get_server_metrics_results`，`vllm/benchmarks/serve.py:391`），缺失的请求位置为 `null`。它们与 `ttfts`、`itls`
-一样体量大，没有 `--save-detailed` 时会被删掉，并且不会进入 PyTorch benchmark 格式的输出。注意它与结果里已有的
-`queue_times`（客户端 max-concurrency semaphore 等待）是两回事。
+结果 JSON 中的 `server_queue_times` 与 `server_ttfts` 两个逐请求列表，只有在至少一个请求带回了这些值时才由 `_get_server_metrics_results`（`vllm/benchmarks/serve.py`）写入，缺失的请求位置为 `null`。它们与 `ttfts`、`itls` 一样体量大，没有 `--save-detailed` 时会被删掉，并且不会进入 PyTorch benchmark 格式的输出。注意它与结果里已有的 `queue_times`（客户端 max-concurrency semaphore 等待）是两回事。
 
 [源码] `vllm/benchmarks/lib/endpoint_request_func.py` - `RequestFuncOutput`、`_update_server_metrics`
 
@@ -1034,26 +1008,59 @@ sequenceDiagram
 
 [源码] `vllm/entrypoints/generate/base/serving.py` - `build_per_request_timing_metrics`
 
+### 10.11.6 非阻塞 GPU 迭代计时与迭代负载快照
+
+如果既想在压测时看到**每个 engine step 在 GPU 上真实跑了多少毫秒**以及**这一步到底拼了多大的 prefill/decode batch**，又不想开完整 profiler 把吞吐拖垮，可以在启动服务时打开 `--enable-logging-iteration-details`（对应 `ObservabilityConfig.enable_logging_iteration_details`）。
+
+它的工作方式分为“GPU 侧非阻塞计时”和“Scheduler 侧负载快照”两条线：
+
+```mermaid
+flowchart LR
+    SCH["Scheduler.schedule: 统计 ScheduledWorkload 与 QueuedWorkload"] --> EXEC["Worker.execute_model: 记录 CUDA start event"]
+    EXEC --> SAMP["Worker.sample_tokens: 记录 CUDA end event, 不等待 GPU"]
+    SAMP --> POLL["IterationTimer.take_ready: 轮询已完成事件, 搭车附到 ModelRunnerOutput"]
+    POLL --> LOG["LoggingStatLogger._log_iteration: 输出每步 token 数与 iteration elapsed time"]
+```
+
+> **读图方法：** 从左向右顺着单次 step 追踪：Scheduler 先记录本步逻辑负载，output worker 在 `execute_model` 前和 `sample_tokens` 后各插一个 CUDA event，绝不调用同步等待；等后面某一步轮询到 `end.query()` 为真时，才把已完成的计时记录随输出捎带回前端日志。
+
+使用和解读这套信号时，要记住四个源码边界：
+
+- **生效条件（`VllmConfig.gpu_iteration_timing`）**：只有在单 API server 进程、CUDA 生成式模型（非 `mm_encoder_only`）、`uni`/`mp` executor 且启用 V1 多进程时，才由 `make_iteration_timer`（`vllm/v1/worker/iteration_timing.py`）在负责返回结果的 `output_rank` 上创建 `IterationTimer`。不满足时（例如多 API server 或非 CUDA），`EngineCore._untimed_iteration_details` 会退回为只记录每步请求/token 数的无计时日志。
+- **计时区间与非阻塞延迟**：`start_iteration_timing` 与 `finish_iteration_timing` 夹住的 CUDA event 跨度覆盖前向计算、采样与推测解码 drafting，同时也包含同一流上的 host 提交空洞；DP 空转时 `time_dummy_batch` 也会给 dummy step 计时。由于不阻塞 GPU，引擎进入空闲前的最后几步计时会留到下一次 step 才顺带吐出。
+- **调度负载快照（`ScheduledWorkload`）**：`make_scheduled_workload`（`vllm/v1/metrics/iteration_workload.py`）在每步推进进度前，统计本步 prefill 与 decode 请求的上下文 token 总和以及长度方差（`sum_prefill_kv_tokens`、`var_prefill_length`、`sum_decode_kv_tokens`、`var_decode_kv_tokens`）。在异步调度加推测解码下，decode 上下文可能略大于最终值（包含上一步可能被拒的 draft tokens）。
+- **排队负载快照（`QueuedWorkload`）**：`QueuedWorkloadTally` 维护等待队列中请求的数量、token 总和与方差，并将被抢占（`PREEMPTED`）或等待远端 KV（`WAITING_FOR_REMOTE_KVS`）的请求归入 decode 队列视角，其余等待请求归入 prefill 队列视角。它记录的是**逻辑 token 数**而非物理 KV block 占用，且在构造 `SchedulerStats` 时采样，时刻可能晚于 `iteration_records` 中延迟回报的 GPU step。
+
+[源码] `vllm/v1/worker/iteration_timing.py` - `IterationTimer`、`make_iteration_timer`、`start_iteration_timing`、`finish_iteration_timing`、`time_dummy_batch`
+
+[源码] `vllm/v1/metrics/iteration_workload.py` - `ScheduledWorkload`、`QueuedWorkload`、`make_scheduled_workload`、`QueuedWorkloadTally`
+
+[源码] `vllm/v1/engine/core.py` - `EngineCore._untimed_iteration_details`
+
+[源码] `vllm/v1/metrics/loggers.py` - `LoggingStatLogger._log_iteration`
+
+[源码] `vllm/config/vllm.py` - `VllmConfig.gpu_iteration_timing`
+
 ---
 
 ## 10.12 从现象到假设：不要让单个指标独自定罪
 
-> **本节先看：** 本节要回答：**从现象到假设：不要让单个指标独自定罪**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+看到“GPU 利用率 99%”或“TTFT 很高”就直接调参，十有八九会南辕北辙。本节把多组常见指标组合映射成可验证的优先假设，并说明 GPU 利用率与 MFU 解析估算的边界。
 
 ### 10.12.1 常见信号组合
 
-> **本节先看：** 下面先用表格整理“常见信号组合”。先横向比较每一列解决的问题和适用边界，再把具体名称映射到源码。
+定位瓶颈时至少把队列、KV 占用、延迟分布和 GPU 忙闲四类信号放在一起看：
 
 | 现象组合 | 优先假设 | 下一步证据 |
 |---|---|---|
-| waiting 上升、GPU 持续忙 | GPU/模型执行饱和 | kernel/collective timeline |
+| waiting 上升、GPU 持续忙 | GPU/模型执行饱和 | GPU 迭代耗时、kernel/collective timeline |
 | KV usage 高、preemption 增加 | KV 容量压力 | block 数、请求长度、抢占日志 |
 | GPU 大量空洞、CPU thread 忙 | input prep/调度/IPC | CPU trace、queue 时间 |
-| GPU 忙但 throughput 低 | 小 kernel、通信或低效 shape | kernel summary、batch shape |
+| GPU 忙但 throughput 低 | 小 kernel、通信或低效 shape | kernel summary、`ScheduledWorkload` / batch shape |
 | TTFT 差、ITL 正常 | queue/prefill 干扰 | queue/prefill histogram |
 | TTFT 正常、ITL 长尾 | decode batch/抢占/通信 | per-step tokens、preemption |
 | 平均正常、p99 很差 | burst、长请求或 straggler | 按长度/rank 分组 |
-| prefix hit 高但收益低 | 命中粒度或其他瓶颈 | computed tokens、GPU timeline |
+| prefix hit 高但收益低 | 命中粒度、远端取回或其他瓶颈 | `prompt_tokens_cached_by_source`、computed tokens、GPU timeline |
 
 ### 10.12.2 GPU utilization 的局限
 
@@ -1069,20 +1076,19 @@ sequenceDiagram
 
 ### 10.12.3 MFU/roofline 也需要 workload context
 
-当前 `vllm/v1/metrics/perf.py` 根据模型配置和 SchedulerOutput 估算每 GPU FLOPS 与读写字节，
-区分 prefill/decode 的 token-context product。它可帮助判断 compute-bound 或 memory-bound，
-但属于解析模型与估算，不是硬件计数器的绝对真值；量化、稀疏和新 kernel 还可能让模型近似
-不完整。
+开启 `enable_mfu_metrics` 后，`vllm/v1/metrics/perf.py` 会根据模型配置和 `SchedulerOutput` 估算每 GPU 的 FLOPS 与读写字节（由 `ExecutionContext` 区分 prefill/decode 的 token-context product，经各 `ComponentMetrics` 汇总为 `PerfStats`）。它可帮助判断算子整体偏 compute-bound 还是 memory-bound，但属于解析估算模型而非硬件性能计数器的绝对真值；量化、稀疏和新 kernel 还可能让模型近似不完整。
+
+[源码] `vllm/v1/metrics/perf.py` - `PerfStats`、`ExecutionContext`、`ComponentMetrics`
 
 ---
 
 ## 10.13 找饱和点，而不是只测“无限请求”
 
-> **本节先看：** 本节要回答：**找饱和点，而不是只测无限请求**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+把 `--request-rate` 设成 `inf` 只能测出“瞬间灌满队列”的极限吞吐，看不出服务从平稳走向排队的拐点。本节讲清开环/闭环负载、饱和曲线、排队论直觉以及后台 probe 的隔离方式。
 
 ### 10.13.1 开环与闭环负载
 
-> **本节先看：** 下面先给出“开环与闭环负载”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+设计压测流量时，先分清下面三种发送模式：
 
 - 固定 request rate 是开环：无论系统变慢，load generator 仍按计划产生请求。
 - 仅设置 max concurrency 不会改变上游到达过程；配合无限 request rate 和充足待发
@@ -1094,7 +1100,7 @@ sequenceDiagram
 
 ### 10.13.2 典型饱和曲线
 
-> **本节先看：** 这一小节先用图建立“典型饱和曲线”的整体路径。先找输入、关键状态和输出，再阅读图后的源码解释，不必一开始记住全部节点。
+随着到达率逐步增加，吞吐与尾延迟的典型变化形态如下：
 
 ```mermaid
 xychart-beta
@@ -1105,7 +1111,7 @@ xychart-beta
     line [8, 10, 14, 25, 55, 95]
 ```
 
-> **读图方法：** 这是“典型饱和曲线”的趋势图。先确认横轴控制变量和纵轴指标，再比较拐点与变化方向；示意曲线用于解释关系，不能替代在指定硬件和负载上的 benchmark。
+> **读图方法：** 横轴是逐步加大的请求负载，纵轴是归一化后的吞吐（先升后平的那条线）与 p99 延迟（先平后陡的那条线）。两条线出现拐点的左侧才是适合线上部署的安全工作区；数值仅为教学示意，不替代实测。
 
 图中第一条曲线为归一化 throughput，第二条为归一化 p99 latency，数值仅为教学示意。
 曲线转折处表示 throughput 开始趋平，而 queue 与 p99 快速上升。生产容量通常应留在转折点
@@ -1177,17 +1183,12 @@ $n_{\mathrm{queue}}$ 是队列中的平均请求数，$\overline{\Delta t}_{\mat
 
 ### 10.13.4 probe request 观察受压体验
 
-当前 serve benchmark 可在主 workload 之外周期发送 1-token probe。它能观察背景压力下轻量
-请求的延迟，但 probe 本身也增加负载；必须记录 probe rate，并与无 probe baseline 对照。
+`bench serve` 支持通过 `--probe-request-rate` 在主 workload 之外周期发送单 token 文本 probe，用来观察高负载下轻量请求会被拖慢到什么程度。注意 probe 本身也会增加服务端负载，因此报告必须记录 probe rate，并与无 probe baseline 对照。
 
-v0.33.0 修了两处会让 probe 污染结果的实现问题（[c54dca96b](https://github.com/vllm-project/vllm/commit/c54dca96b)，
-[#60511](https://github.com/vllm-project/vllm/pull/60511)）：
+为了避免 probe 干扰主压测数据，`vllm/benchmarks/serve.py` 做了两处隔离：
 
-- **连接池。** 主 session 的连接池上限等于 `--max-concurrency`；probe 与主请求共用时，会排在池子里等连接，
-  于是测到的“probe 延迟”里混进了客户端等连接的时间。现在 probe 用自己的 `make_session(1)`（一条独立连接，
-  `vllm/benchmarks/serve.py:856` 的 `make_session` 工厂与 probe 循环），主池容量不被占用，也不再被主 workload 反压。
-  测试 `test_bench_serve_insecure` 为此加上 `--probe-request-rate 5`，确认独立 session 也遵守 `--insecure`。
-- **duration。** 见 10.7.1：先计 `benchmark_duration`，再停 probe。
+- **独立连接池。** 主 session 的连接上限等于 `--max-concurrency`；probe 绕开主信号量，在 `probe_loop` 中通过 `make_session(1)` 创建独立的单连接 session（同样遵守 `--insecure` 等 SSL 设置，由 `tests/benchmarks/test_serve_cli.py` 的 `test_bench_serve_insecure` 覆盖），既不占用主连接池，也不会把客户端等连接时间混进 probe 延迟。
+- **先结算主时长、后停 probe。** 见 10.7.1：主 workload 全部完成后立即计算 `benchmark_duration`，随后再调用 `probe_stop.set()` 并等待 probe 协程退出，防止最后一个 probe 间隔拉长主吞吐分母。
 
 ```mermaid
 sequenceDiagram
@@ -1203,17 +1204,17 @@ sequenceDiagram
     T->>P: 之后才 probe_stop.set() 并等待退出
 ```
 
-> **读图方法：** 这是 probe 与主 workload 分离后的时序图。先看两条并行的连接路径（主 session 与 probe 专用 session 互不占用连接），再看最下面三行：先停止计时，后停止 probe，所以最后一个 probe 间隔不会进入主 workload 的 duration。
+> **读图方法：** 先看上半部分两条并行路径：主请求走主 session，probe 走独立 session，互不争抢连接；再看最下面三行：先结算 `benchmark_duration`，再通知 probe 停止，确保尾部等待不污染主吞吐。
 
 ---
 
 ## 10.14 参数实验矩阵：每个旋钮改变哪条机制
 
-> **本节先看：** 本节要回答：**参数实验矩阵：每个旋钮改变哪条机制**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+调参最怕盲目网格搜索。下面按 Scheduler、KV Cache、编译/CUDA Graph 和并行策略四个维度，把常用旋钮对应的收益、代价与必看观测项整理成速查矩阵。
 
 ### 10.14.1 Scheduler 参数
 
-> **本节先看：** 下面先用表格整理“Scheduler 参数”。先横向比较每一列解决的问题和适用边界，再把具体名称映射到源码。
+调整调度参数本质是在“单步算得多饱满”与“短请求等多久”之间找平衡：
 
 | 参数方向 | 可能收益 | 可能代价 | 应观察 |
 |---|---|---|---|
@@ -1225,7 +1226,7 @@ sequenceDiagram
 
 ### 10.14.2 KV Cache 参数
 
-> **本节先看：** 下面先用表格整理“KV Cache 参数”。先横向比较每一列解决的问题和适用边界，再把具体名称映射到源码。
+调整 KV Cache 旋钮直接影响可容纳的并发序列数、显存余量以及重复前缀的复用效率：
 
 | 参数方向 | 可能收益 | 可能代价 | 应观察 |
 |---|---|---|---|
@@ -1237,7 +1238,7 @@ sequenceDiagram
 
 ### 10.14.3 compile 与 CUDA Graph 参数
 
-> **本节先看：** 下面先给出“compile 与 CUDA Graph 参数”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+评估编译与图重放优化时，不要只看是否“打开开关”，必须用下面几项检查确认实际命中：
 
 - eager baseline 用于判断 compile/graph 的净收益。
 - compile sizes 影响编译范围与冷启动。
@@ -1247,7 +1248,7 @@ sequenceDiagram
 
 ### 10.14.4 并行参数
 
-第 9 章已经说明 TP/PP/DP/EP/PCP/DCP 的成本不同。实验矩阵至少同时报告每 GPU 与系统级：
+第 09 章已经说明 TP/PP/DP/EP/PCP/DCP 的成本不同。实验矩阵至少同时报告每 GPU 与系统级：
 
 - throughput；
 - p99 latency；
@@ -1262,7 +1263,7 @@ sequenceDiagram
 
 ## 10.15 Profiling：选择能回答问题的工具
 
-> **本节先看：** 本节要回答：**Profiling：选择能回答问题的工具**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+指标只能告诉你“哪一段慢了”，要看清具体是哪个算子、哪次通信还是哪段 Python 代码占了时间，就需要分层使用不同的 profiler。
 
 ### 10.15.1 profiling 会改变被测系统
 
@@ -1275,16 +1276,13 @@ memory、stack 或 FLOPS 记录还会增加额外开销。因此：
 
 ### 10.15.2 PyTorch Profiler
 
-当前 `ProfilerConfig` 支持：
+PyTorch Profiler 是排查算子与 Python 调用栈最顺手的中等开销工具。`ProfilerConfig`（`vllm/config/profiler.py`）支持：
 
-- 由平台决定默认 activities，并可通过 `torch_profiler_activities` 显式选择；
-  CUDA Worker 默认 CPU+CUDA，XPU Worker 默认 CPU+XPU，CPU Worker 默认 CPU；
-  不支持的 activity 组合会在 Worker 校验时拒绝；
-- stack、shape、memory、FLOPS 选项；
-- wait/warmup/active schedule；
-- delay/max engine iterations；
-- rank-qualified trace names；
-- 可选 CUDA Graph capture trace。
+- 由平台决定默认 activities，并可通过 `torch_profiler_activities` 显式选择：CUDA Worker 默认 `["CPU", "CUDA"]`，XPU Worker 默认 `["CPU", "XPU"]`，CPU Worker 默认 `["CPU"]`（仅选 `["CUDA"]` 会同时跳过 CPU 注解与 AsyncLLM 前端 CPU trace 以减小开销）；不支持的组合会在 `validate_worker_profiler_config` 时被拒绝；
+- `torch_profiler_with_stack`（默认开）、`torch_profiler_record_shapes`、`torch_profiler_with_memory`、`torch_profiler_with_flops`、`torch_profiler_use_gzip` 与 `torch_profiler_dump_cuda_time_total` 选项；
+- `wait_iterations` / `warmup_iterations` / `active_iterations` 调度窗口；
+- `delay_iterations` / `max_iterations` 引擎步边界，以及 `ignore_frontend` 开关；
+- 带完整并行拓扑坐标的 trace 文件名，并在 Kineto 激活后自动写入 `vllm_version` 元数据（`_maybe_add_version_metadata`）。注意配置中遗留的 `capture_torch_profiler` 字段已弃用且不再生效（只有 Proton 支持 CUDA Graph capture 阶段观察）。
 
 ```text
 vllm serve MODEL \
@@ -1293,64 +1291,41 @@ vllm serve MODEL \
 vllm bench serve ... --profile --num-prompts 8
 ```
 
-Worker 通过 `vllm/profiler/wrapper.py` 的 `create_worker_profiler` 与
-`create_graph_capture_profiler` 创建 profiler，配置验证由 `validate_worker_profiler_config`
-负责；具体 wrapper 类已不在 `gpu_worker.py` 定义。
+Worker 通过 `vllm/profiler/wrapper.py` 的 `create_worker_profiler` 创建具体 wrapper（`TorchProfilerWrapper` / `CudaProfilerWrapper` / `ProtonProfilerWrapper`），配置验证由 `validate_worker_profiler_config` 负责。多 rank 下每个 Worker 各自输出 trace 与 `.profiler_out.txt` 汇总表，文件名由 `get_worker_rank_suffix`（`vllm/distributed/utils.py`）生成，包含完整六维拓扑坐标 `dp{dp}_pp{pp}_tp{tp}_pcp{pcp}_dcp{dcp}_ep{ep}_rank{global_rank}`（AsyncLLM 前端 CPU trace 使用 `<hostname>_<pid>.async_llm`）；比较之前先确认打开的是目标 rank，而不是只看 rank 0。
 
-多 rank 下每个 Worker 各自产生 trace。比较之前先确认 trace 文件对应的 DP/PP/TP/DCP/EP
-坐标，而不是只打开 rank 0。
+在服务运行期间，调用 `POST /start_profile`（`StartProfileRequest`，`vllm/entrypoints/serve/profile/api_router.py`）或 Python API `LLM.start_profile(...)` 还可以按单次 session 传入可选覆盖项：
 
-v0.32.0 的 `/start_profile` 可按 session 指定 `profile_prefix`、`delay_iterations`、
-`max_iterations`；后两项必须是非负 JSON 整数，max_iterations=0 表示不限制。
-这些迭代边界约束 Worker profiler，不约束 AsyncLLM 前端 CPU profiler；后者从 start 持续到 stop。
-即使 Worker 达到迭代上限，也必须调用 `/stop_profile`，否则下一次 start 会返回 HTTP 409。
-trace/summary 文件名使用 rank 或 hostname_pid.async_llm 前缀，session prefix 可避免覆盖。
-
-v0.33.0 的 `/start_profile` 请求体多了一个可选字段 `profiler_kwargs`（JSON 对象，
-`StartProfileRequest.profiler_kwargs`，`vllm/entrypoints/serve/profile/api_router.py`），
-用于**只对这一次 session** 覆盖 PyTorch profiler 的构造参数，例如 `{"record_shapes": true, "with_stack": true}`；
-Python API `LLM.start_profile(..., profiler_kwargs=...)` 同样接受。路由层只要求它是 JSON 对象，不检查键名。
-Worker 侧 `TorchProfilerWrapper` 把 `profiler_config` 派生的基础参数 `_base_profiler_kwargs` 与请求覆盖项合并
-（`vllm/profiler/wrapper.py`：`set_profiler_kwargs`，仅在 profiler 未处于 active 时生效，且保留原来的
-`on_trace_ready`）。`Worker.profile` 在每次 start 时都调用它（`vllm/v1/worker/gpu_worker.py:1562`），
-每次都从基础参数重新合并，所以上一次的覆盖不会泄漏到下一次。
-基类 `WorkerProfiler.set_profiler_kwargs` 是空操作，因此 CUDA、Proton 等非 torch profiler 会忽略该字段
-（[dd5e75449](https://github.com/vllm-project/vllm/commit/dd5e75449)，
-[#51974](https://github.com/vllm-project/vllm/pull/51974)；该 PR 标题只写了 profile_prefix，
-本次 `5df63a72..4ba787ec` 区间内它带来的新增字段是 `profiler_kwargs`）。
-对应实验含义：想比较“有/无 shape 记录”的开销，不必重启服务，只需在两次 session 里换 `profiler_kwargs`；
-但 stack/shape 仍会显著增加开销，得到的 trace 只用于定位，不能当吞吐数据。
+- `profile_prefix`：1–128 位 ASCII 前缀，拼在 trace 与汇总文件名前避免互相覆盖；
+- `delay_iterations` 与 `max_iterations`：严格非负 JSON 整数（`0` 表示不限制），由 `validate_profile_iteration_bounds` 校验。注意这两项只约束 Worker profiler，不约束 AsyncLLM 前端 CPU profiler（后者从 start 持续到 stop）；即使 Worker 达到 `max_iterations` 自动停止，仍必须调用 `/stop_profile` 结束会话，否则下一次 `/start_profile` 会触发 `ProfilerAlreadyActiveError` 并返回 HTTP 409；
+- `profiler_kwargs`：JSON 对象，仅对本次 session 覆盖传给 `torch.profiler.profile` 的原生关键字参数（例如 `{"record_shapes": true, "profile_memory": true}`；注意 PyTorch 原生键名是 `profile_memory`，而非 `ProfilerConfig` 中的 `torch_profiler_with_memory`）。每次 `/start_profile` 都会基于初始配置重新合并覆盖项，不会泄漏到下一次 session；CUDA/Proton 等非 torch profiler 会忽略它。
 
 ```mermaid
 flowchart LR
-    REQ["POST /start_profile 请求体: profile_prefix / delay / max / profiler_kwargs"] --> API["StartProfileRequest: 只保留提供了的字段"]
-    API --> ENG["AsyncLLM.start_profile -> EngineCore.profile -> Worker.profile"]
-    ENG --> NEW{"Worker 上已有 profiler 实例?"}
-    NEW -->|"否: 第一次 start"| CREATE["create_worker_profiler(..., profiler_kwargs)"]
-    NEW -->|"是"| SET
-    CREATE --> SET["每次 start 都调用 set_profiler_kwargs: 非 active 时重算 = 基础参数 + 覆盖项"]
-    SET --> RUN["profiler.start(delay_iterations, max_iterations)"]
+    REQ["POST /start_profile: profile_prefix / delay / max / profiler_kwargs"] --> API["StartProfileRequest -> AsyncLLM -> EngineCore -> Worker.profile"]
+    API --> CFG["按初始配置 + 本次覆盖项生效（仅限当前 session）"]
+    CFG --> RUN["profiler.start(delay_iterations, max_iterations)"]
+    RUN --> STOP["采样结束后调用 POST /stop_profile 关闭会话并落盘"]
 ```
 
-> **读图方法：** 这是 `profiler_kwargs` 从 HTTP 请求到 torch profiler 的传递图。先看上半部分：字段一路透传到 Worker；再看菱形：第一次 session 在创建 profiler 时带上覆盖项，随后每次 start（包括第一次）都经 `set_profiler_kwargs` 按“基础参数 + 本次覆盖项”重算，最后才进入 `start`。
+> **读图方法：** 从左向右看一次安全采样的完整闭环：`/start_profile` 传入的前缀、步数边界与 `profiler_kwargs` 只作用于当前 session（不会污染下一次采集）；即使达到 `max_iterations` 自动停采，最后仍必须调用 `/stop_profile` 关闭会话，否则再次 start 会返回 HTTP 409。
 
 [设计] `docs/contributing/profiling.md` - Profile with PyTorch Profiler
 
-[源码] `vllm/config/profiler.py` - `validate_profile_iteration_bounds`
+[源码] `vllm/config/profiler.py` - `ProfilerConfig`、`validate_profile_iteration_bounds`
 
-[源码] `vllm/profiler/wrapper.py` - `TorchProfilerWrapper.set_profiler_kwargs`、`create_worker_profiler`
+[源码] `vllm/entrypoints/serve/profile/api_router.py` - `StartProfileRequest`、`start_profile`
+
+[源码] `vllm/profiler/wrapper.py` - `TorchProfilerWrapper`、`TorchProfilerWrapper.set_profiler_kwargs`、`create_worker_profiler`、`validate_worker_profiler_config`
+
+[源码] `vllm/distributed/utils.py` - `get_worker_rank_suffix`
 
 [源码] `vllm/v1/worker/gpu_worker.py` - `Worker.profile`
 
 ### 10.15.3 Proton
 
-Proton 面向 Triton kernel，可输出 aggregate tree 或 Chrome trace。本版本通过 NVIDIA
-CUPTI 支持 CUDA Graph attribution，不再一律要求 eager。启用
-`proton_graph_attribution=true` 需 Triton >= 3.7、`proton_data="tree"`，且不能与
-`periodic_flushing` 同时使用；Worker 在 capture 阶段启动观察，随后分开记录 profile runs。
-Chrome trace 需 `proton_data="trace"`，因此仍须 `--enforce-eager` 禁用 CUDA Graph。
-不启用 attribution 时，有 CUDA Graph 的执行不能正确归因 replayed kernels。
-它适合深入 kernel，但不替代完整 CPU、IPC 和网络时间线。
+Proton 面向 Triton kernel，通过 NVIDIA CUPTI 收集低开销聚合树（`proton_data="tree"`，支持 `hatchet` / `hatchet_msgpack`）或 Chrome trace（`proton_data="trace"`）。启用 `proton_graph_attribution=true` 时，Worker 会在 CUDA Graph capture 阶段经 `create_graph_capture_profiler` 挂接 `ProtonProfilerWrapper.capture_cuda_graphs` 观察图构建，随后将每次 `/start_profile` 到 `/stop_profile` 独立写成一轮 phase 数据并丢弃启动期活动，从而在开启 CUDA Graph 时仍能把重放 kernel 正确归因。
+
+使用边界很明确：`proton_graph_attribution=true` 需要 Triton >= 3.7 且 `proton_data="tree"`，且不能与 `periodic_flushing` 同时开启；如果输出 Chrome trace（`proton_data="trace"`）或开启 `proton_mode="pcsampling"`，仍需 `--enforce-eager` 禁用 CUDA Graph。不启用 attribution 时，有 CUDA Graph 的执行无法正确归因重放 kernel。它适合深入分析 Triton kernel，但不替代完整的 CPU、IPC 和网络时间线。
 
 [源码] `vllm/profiler/wrapper.py` - `ProtonProfilerWrapper`、`create_graph_capture_profiler`
 
@@ -1358,7 +1333,7 @@ Chrome trace 需 `proton_data="trace"`，因此仍须 `--enforce-eager` 禁用 C
 
 ### 10.15.4 Nsight Systems
 
-Nsight Systems 更适合低开销系统时间线，观察：
+Nsight Systems 更适合低开销系统级时间线，观察：
 
 - CPU thread 与 CUDA API；
 - kernel launch gap；
@@ -1367,19 +1342,23 @@ Nsight Systems 更适合低开销系统时间线，观察：
 - streams 间 overlap；
 - 多进程时间关系。
 
-多进程 vLLM 常需 `--trace-fork-before-exec=true`，CUDA Graph 可使用
-`--cuda-graph-trace=node`；动态 capture 可由 vLLM 的 CUDA profiler API 配合 start/stop。
+多进程 vLLM 建议设置 `VLLM_WORKER_MULTIPROC_METHOD=spawn` 并传入 `--trace-fork-before-exec=true`，CUDA Graph 可配合 `--cuda-graph-trace=node`；动态捕获区间可用 `--capture-range=cudaProfilerApi --capture-range-end repeat` 搭配服务端 `--profiler-config.profiler cuda`（对应 `CudaProfilerWrapper`）和 `/start_profile` / `/stop_profile` 控制。
+
+[源码] `vllm/profiler/wrapper.py` - `CudaProfilerWrapper`
+
+[设计] `docs/contributing/profiling.md` - Profile with NVIDIA Nsight Systems
 
 ### 10.15.5 CPU profiler
 
-若 GPU 时间线存在空洞，应继续检查：
+若 GPU 时间线存在明显空洞，说明瓶颈很可能在宿主机的 Python 控制面，应继续检查：
 
 - tokenization 与 chat template；
 - input processing 与 multimodal preprocessing；
 - Scheduler Python；
 - block hashing 与 BlockPool；
 - IPC serialization、message queue；
-- detokenization 与 HTTP streaming。
+- detokenization 与 HTTP streaming；
+- Python 垃圾回收停顿（可设置 `VLLM_GC_DEBUG=1` 观察每次 `gc.collect` 耗时）。
 
 `cProfile` 适合 Python call 聚合，但对异步并发和跨进程时间线有限；必要时结合 per-process
 trace 与日志中的 request ID。
@@ -1388,11 +1367,11 @@ trace 与日志中的 request ID。
 
 ## 10.16 读时间线的模式语言
 
-> **本节先看：** 本节要回答：**读时间线的模式语言**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+第一次打开 Perfetto 或 Nsight Systems 时间线，满屏色块往往让人无从下手。其实推理系统里最常见的瓶颈在时间线上只有六种典型“长相”，先记住这六张素描，再去对照真实 trace 就会快很多。
 
 ### 10.16.1 launch-bound decode
 
-> **本节先看：** 下面的代码或调用链只保留“launch-bound decode”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+小 batch decode 时，GPU 轨道上会出现密密麻麻的短算子和中间空白，CPU 轨道却忙个不停：
 
 ```text
 GPU: [tiny kernel] gap [tiny kernel] gap [tiny kernel] gap
@@ -1404,7 +1383,7 @@ batch；验证时看 gap 是否缩短，而不只是 GPU utilization 是否上�
 
 ### 10.16.2 memory-bound attention
 
-> **本节先看：** 下面的代码或调用链只保留“memory-bound attention”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+GPU 看起来一直满载、没有明显空洞，但算力利用率远低于峰值，主要时间都在从 HBM 搬运 KV：
 
 ```text
 GPU: [long attention / KV read] [long attention / KV read]
@@ -1417,7 +1396,7 @@ SM:  below peak FLOPS
 
 ### 10.16.3 PP bubble
 
-> **本节先看：** 下面的代码或调用链只保留“PP bubble”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+流水线并行（PP）下，不同 stage 的 GPU 交替出现计算块与成片空白，形成“气泡”：
 
 ```text
 PP0: compute ---- idle ---- compute ---- idle
@@ -1429,7 +1408,7 @@ PP1: idle ---- compute ---- idle ---- compute
 
 ### 10.16.4 EP straggler
 
-> **本节先看：** 下面的代码或调用链只保留“EP straggler”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+专家并行（EP）下，少数分到过多 token 的热门 rank 拖住整个 `combine` 集合通信，其余 rank 只能干等：
 
 ```text
 rank 0: dispatch [expert compute---------------] combine
@@ -1440,7 +1419,7 @@ rank 1: dispatch [expert compute----] waiting  combine
 
 ### 10.16.5 CPU control-plane gap
 
-> **本节先看：** 下面的代码或调用链只保留“CPU control-plane gap”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+相邻两个 step 的 GPU 计算之间出现整段空白，而同期 CPU 正忙着调度、准备输入或跨进程通信：
 
 ```text
 GPU: compute ................. compute
@@ -1452,7 +1431,7 @@ CPU: scheduler/input/IPC work
 
 ### 10.16.6 KV pressure 与 preemption
 
-> **本节先看：** 这一小节先用图建立“KV pressure 与 preemption”的整体路径。先找输入、关键状态和输出，再阅读图后的源码解释，不必一开始记住全部节点。
+长请求把 KV 池逼近上限后，系统会进入一条“抢占 → 重算 → 尾延迟与排队一起恶化”的正反馈链：
 
 ```mermaid
 flowchart LR
@@ -1463,7 +1442,7 @@ flowchart LR
     T --> Q[Queue grows further]
 ```
 
-> **读图方法：** 这张图用于压缩“KV pressure 与 preemption”的整体关系。先从左向右找到起点、关键转换和终点，再问每条跨层箭头是否意味着函数调用、消息传递、内存访问或状态更新。
+> **读图方法：** 从左向右顺着因果链看为什么“单靠加大吞吐参数”可能适得其反：KV 池接近饱和会触发抢占与重算，反而拉长尾延迟并堆积更多排队请求。
 
 这是反馈循环。仅增大 token budget 可能让瞬时吞吐更高，却更快吃满 KV，最终让尾延迟恶化。
 
@@ -1471,7 +1450,7 @@ flowchart LR
 
 ## 10.17 Component 与 kernel benchmark 的正确用法
 
-> **本节先看：** 本节要回答：**Component 与 kernel benchmark 的正确用法**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+当你怀疑某个单独模块（比如 BlockPool、prefix cache 或单个 attention kernel）是热点时，可以用组件级微基准快速验证改动；但永远不要把微基准加速比直接当成线上端到端收益。
 
 ### 10.17.1 `benchmarks/benchmark_block_pool.py`
 
@@ -1480,15 +1459,19 @@ flowchart LR
 只能回答 Python block allocator 在指定 pool/allocate size 下的成本，不能说明完整 KV
 Cache 或 GPU attention 性能。
 
+[源码] `benchmarks/benchmark_block_pool.py` - `main`
+
 ### 10.17.2 prefix cache benchmark
 
 `benchmarks/benchmark_prefix_caching.py` 可构造固定 prompt 或 ShareGPT prompts，并重复、排序或打乱。它
 适合建立有/无 cache 的对照，但使用 `time.time` 包围整个 `llm.generate`，没有 TTFT/ITL
 拆分。若要解释交互体验，应结合 serve benchmark 与 cache metrics。
 
+[源码] `benchmarks/benchmark_prefix_caching.py` - `test_prefix`、`sample_requests_from_random`、`repeat_and_sort_requests`
+
 ### 10.17.3 attention/kernel benchmark
 
-必须使用从真实 trace 提取的 shape 分布，而不是只测一个方便的 `batch=1, seq=2048`。至少覆盖：
+必须使用从真实 trace 提取的 shape 分布（例如 `benchmarks/attention_benchmarks/`），而不是只测一个方便的 `batch=1, seq=2048`。至少覆盖：
 
 - prefill 与 decode；
 - 常见和尾部 batch sizes；
@@ -1529,7 +1512,7 @@ $$
 
 ## 10.18 从 baseline 到优化结论的闭环
 
-> **本节先看：** 本节要回答：**从 baseline 到优化结论的闭环**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+前面介绍了所有工具和指标，这里把它们串成一套可以直接照着执行的六步闭环，让你第一次做性能调优也有清晰顺序。
 
 ### 10.18.1 第一步：建立可复现 baseline
 
@@ -1553,7 +1536,7 @@ flowchart TD
     F -- no --> H[network/frontend/timestamp mismatch]
 ```
 
-> **读图方法：** 这是“第二步：定位用户指标的主要组成”的流程图。先从上向下只追一条主路径，确认输入经过哪些关键阶段到达输出；第二遍再看虚线、回边和旁路，它们通常表示反馈、复用或可选分支。
+> **读图方法：** 这是一棵自上而下的排查决策树：依次排除客户端并发排队、服务端调度排队、prefill 计算，如果三者都不高，再查网络传输、前端处理或时钟对齐问题。
 
 ### 10.18.3 第三步：提出可证伪假设
 
@@ -1580,7 +1563,7 @@ $$
 **怎么算出来：**比值 $x_{\mathrm{treatment}}/x_{\mathrm{baseline}}$ 等于 1 表示没变；减去 1 得到“相对 baseline 多了几分之几”，乘 $100\%$ 变成百分数。
 例如 p99 TTFT 从 800 ms 变成 680 ms（教学数字）：$680\div800=0.85$，$0.85-1=-0.15$，即 $-15\%$；吞吐从 1000 token/s 变成 1080 token/s：$1080\div1000=1.08$，$1.08-1=0.08$，即 $+8\%$。
 
-**核对：**与 `examples/ch10_benchmark_reasoning.py` 的 `compare_runs`（`throughput_change_pct`、`p99_latency_change_pct`，`:271-278`）的写法一致：`treatment / baseline - 1` 再乘 100。
+**核对：**与 `examples/ch10_benchmark_reasoning.py` 的 `compare_runs`（`throughput_change_pct`、`p99_latency_change_pct`）写法一致：`treatment / baseline - 1` 再乘 100。
 
 对于 latency，负 change 是改善；对于 throughput，正 change 是改善。报告中必须明确方向。
 
@@ -1604,7 +1587,7 @@ $$
 
 ## 10.19 综合案例：长 prompt 干扰短聊天请求
 
-> **本节先看：** 本节要回答：**综合案例：长 prompt 干扰短聊天请求**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+下面用一个真实线上最常见的混合流量场景，把 10.18 的六步闭环完整演练一遍。
 
 ### 10.19.1 问题定义
 
@@ -1618,7 +1601,7 @@ Workload 包含：
 
 ### 10.19.2 Baseline 要记录的证据
 
-> **本节先看：** 这一小节先用图建立“Baseline 要记录的证据”的整体路径。先找输入、关键状态和输出，再阅读图后的源码解释，不必一开始记住全部节点。
+先从客户端分组延迟、引擎调度指标和时间线三条线同时取证，汇合出可证伪假设：
 
 ```mermaid
 flowchart LR
@@ -1630,17 +1613,17 @@ flowchart LR
     T --> H
 ```
 
-> **读图方法：** 阅读“Baseline 要记录的证据”这张流程图时，先把方框看成对象或状态，把箭头看成数据或控制的移动。第一遍从左向右建立顺序，第二遍再核对分支发生的条件。
+> **读图方法：** 从左到右把同一轮 baseline 拆成三条证据链——客户端按长短分组的延迟、服务端调度与 KV 指标、CPU/GPU 时间线——三者互相印证后再形成右端的优化假设。
 
 - 按短/长请求分别计算 TTFT/TPOT/E2EL；
-- Scheduler iteration 的 context/generation tokens；
+- Scheduler iteration 的 context/generation tokens 与 GPU 迭代耗时；
 - waiting/running、KV usage、preemptions；
 - 每 step GPU kernel 时间和 idle gap；
 - CUDA Graph mode/fallback。
 
 ### 10.19.3 候选实验顺序
 
-> **本节先看：** 下面先给出“候选实验顺序”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+拿到 baseline 证据后，按影响面从小到大、代价从低到高的顺序逐项做单变量实验：
 
 1. 调整 chunked prefill/token budget，观察短请求 TTFT 与长请求 E2EL 的交换。
 2. 调整 max sequences，观察 decode batch 和 KV pressure。
@@ -1661,7 +1644,7 @@ flowchart LR
 
 ### 10.19.5 合格结论示例的结构
 
-> **本节先看：** 下面的代码或调用链只保留“合格结论示例的结构”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+一份可复用、可复核的优化结论应当同时写清环境、收益、代价、机制证据、正确性结果与未覆盖边界：
 
 ```text
 在固定 commit、模型、H100xN、Poisson RPS 和 80/20 长度分布下，配置 X 相对 baseline
@@ -1672,19 +1655,9 @@ trace 显示最长 prefill step 从 D ms 降至 E ms，GPU idle 增加 F%。所�
 
 ---
 
-### v0.32.0：区分等待、KV 取回与缓存来源
-
-Prometheus 的 `vllm:num_requests_kv_fetch_by_stage` 仅在配置为 KV consumer 时注册，
-按 waiting_to_start、in_progress、completed_waiting 区分异步 KV 取回阶段。
-`vllm:prompt_tokens_cached_by_source` 则在准入时按 device、host、disk、p2p 或
-external_unspecified 计数，不能把所有缓存命中都解释为本地 HBM 复用。
-新增指标帮助定位等待来源，不改变 TTFT/ITL 的时间单位，也不自动证明缓存有端到端收益。
-
-[源码] `vllm/v1/metrics/loggers.py` - `PrometheusStatLogger`
-
 ## 10.20 参数扫描与 Pareto frontier
 
-> **本节先看：** 本节要回答：**参数扫描与 Pareto frontier**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+当需要同时权衡“单用户速度”与“每张卡成本”时，单靠一张排行榜挑第一名往往会选错。本节讲清帕累托前沿的直觉、vLLM 内置 `bench sweep` 的工作方式和读图时的分母边界。
 
 ### 10.20.1 为什么不选“分数最高的一行”
 
@@ -1709,8 +1682,7 @@ flowchart TD
     B ---|各有取舍，均保留| C["C：200 token/s，160 ms"]
 ```
 
-> **读图方法：** 先沿有向边看 B 为什么能淘汰 A、D，再看 B 与 C 之间表示取舍的无向线。
-> 节点位置不是坐标值，比较依据是上表；读完应能解释为什么高吞吐的 C 和低延迟的 B 都在前沿。
+> **读图方法：** 先沿有向边看 B 为什么能淘汰 A、D，再看 B 与 C 之间表示取舍的无向线。节点位置不是坐标值，比较依据是上表；读完应能解释为什么高吞吐的 C 和低延迟的 B 都在前沿。
 
 若业务要求 p99 不超过 120 ms，这组候选应选 B；没有该约束时，前沿本身不能替读者决定。
 真实实验还应考虑测量噪声，不能把统计上无法区分的小差异当作确定优势。
@@ -1719,18 +1691,17 @@ flowchart TD
 
 ### 10.20.2 当前 `bench sweep`
 
-`ParameterSweep` 从 JSON 读取命名参数组合，把键归一化为 CLI 参数并运行 server/benchmark
-组合。workload sweep 可以从 serial 到 batch 估计范围，再探索中间 request rate 或
-max concurrency。结果汇总后可绘图。
+`ParameterSweep`（`vllm/benchmarks/sweep/param_sweep.py`）从 JSON 读取命名参数组合（校验 `_benchmark_name` 唯一），通过 `ParameterSweepItem.apply_to_cmd` 把键归一化为 CLI 参数并运行 server/benchmark 组合；`serve_workload.py`（`explore_comb_workloads`、`run_comb_workload`）则先跑 serial（`max_concurrency=1`）与 batch（`max_concurrency=dataset_size`）估计区间，再探索中间 `request_rate` 或 `max_concurrency` 档位。
 
-v0.32.0 新增 `--warmup-num-prompts`，在每个参数组合前执行一轮不计入正式结果的 warmup，
-单独保存为 warmup.json。`--continue-on-error` 可记录 .failure.json 并继续后续运行，
-失败返回 None，不能混入成功测量的平均值。warmup 失败也可能在该选项下继续，因此报告必须
-检查失败文件，不能只看最后的汇总图。
+在单组扫描 `run_comb`（`vllm/benchmarks/sweep/serve.py`）中，`--warmup-num-prompts` 会在正式测量前执行一轮单独保存为 `warmup.json` 的预热，不计入 `summary.json`；`--continue-on-error` 会将单次失败写入 `.failure.json` 并返回 `None` 后继续后续运行，避免失败样本混入平均值。注意 warmup 失败也可能在该选项下继续，因此报告必须检查失败文件，不能只看汇总图。
+
+[源码] `vllm/benchmarks/sweep/param_sweep.py` - `ParameterSweep`、`ParameterSweepItem`、`ParameterSweepItem.apply_to_cmd`
+
+[源码] `vllm/benchmarks/sweep/serve_workload.py` - `explore_comb_workloads`、`run_comb_workload`
 
 [源码] `vllm/benchmarks/sweep/serve.py` - `run_comb`
 
-[测试] `tests/benchmarks/sweep/test_param_sweep.py` - `test_run_comb_excludes_warmup_from_measured_results`、`test_run_comb_continue_on_error_keeps_later_runs`
+[测试] `tests/benchmarks/sweep/test_param_sweep.py` - `TestParameterSweep`、`test_unique_benchmark_names_validation`、`test_run_comb_excludes_warmup_from_measured_results`、`test_run_comb_continue_on_error_keeps_later_runs`
 
 上面的教学例子使用“吞吐越高、延迟越低”两项目标。当前上游 `plot_pareto.py` 使用的则是
 `tokens_per_user` 与 `tokens_per_gpu`，两轴均越高越好；不能把教学坐标直接当作该工具的输出口径。
@@ -1740,7 +1711,7 @@ v0.32.0 新增 `--warmup-num-prompts`，在每个参数组合前执行一轮不�
 相同”的被支配点。因此工具画出的集合不严格等同于上文的数学定义，解释报告时应检查
 原始数值和容差。
 
-[源码] `vllm/benchmarks/sweep/plot_pareto.py` - `_pareto_frontier`
+[源码] `vllm/benchmarks/sweep/plot_pareto.py` - `_pareto_frontier`、`plot_pareto`
 
 ### 10.20.3 每用户与每 GPU 效率
 
@@ -1765,20 +1736,17 @@ $\mathrm{thr}_{\mathrm{user}}$ 的单位为 token/(s·user)，$\mathrm{thr}_{\ma
 取教学数字 $\mathrm{thr}_{\mathrm{out}}=4000$ token/s、$n_{\mathrm{users}}=50$、$n_{\mathrm{GPU}}=8$：
 $\mathrm{thr}_{\mathrm{user}}=4000\div50=80$ token/(s·user)，$\mathrm{thr}_{\mathrm{GPU}}=4000\div8=500$ token/(s·GPU)。总产出不变时，GPU 越多，$\mathrm{thr}_{\mathrm{GPU}}$ 越低。
 
-**核对：**`vllm/benchmarks/sweep/plot_pareto.py` 的 `_prepare_records`：`tokens_per_user = throughput / user_count`（`:122`）、`tokens_per_gpu = throughput / gpu_count`（`:123`），
-其中 `throughput` 取 `output_throughput`（`:115`），与上面两式同形。
+**核对：**`vllm/benchmarks/sweep/plot_pareto.py` 的 `_prepare_records` 从 `output_throughput` 取出 `throughput`，按 `tokens_per_user = throughput / user_count`、`tokens_per_gpu = throughput / gpu_count` 计算，与上面两式同形。
 
 **工具行为与物理含义需要分开。** `_infer_user_count` 优先使用指定字段，否则用
-`request_rate`，最后才回退到 peak concurrency。但 request/s 不是用户数：
+`request_rate`，最后才回退到 peak concurrency（`max_concurrent_requests`）。但 request/s 不是用户数：
 $1000\ \mathrm{token/s}\div10\ \mathrm{request/s}=100\ \mathrm{token/request}$，单位是 token/request，不能标成每用户生成速率。
 要使用上面的第一式，应显式提供有定义的活跃用户/并发数，并在图上写清分母。
 
-GPU 数可由显式字段或 $n_{\mathrm{GPU}}=\mathrm{TP}\times\mathrm{PP}\times\mathrm{DP}$ 推导（缺失的字段按 1 计，`_infer_gpu_count` 逐项相乘，`plot_pareto.py:80-87`）；
-例如 $\mathrm{TP}=2$、$\mathrm{PP}=1$、$\mathrm{DP}=4$ 得 $2\times1\times4=8$ 张卡。当前默认推导未计入 PCP，含 PCP 的实验真实卡数是 $\mathrm{TP}\times\mathrm{PP}\times\mathrm{PCP}\times\mathrm{DP}$（第 9 章的 $W_{\mathrm{all\_dp}}$），应
-显式提供 GPU count。这些是对上游工具结果的解释限制，不是推荐照搬的估算方法。
+GPU 数可由显式字段或 `_infer_gpu_count` 按 $n_{\mathrm{GPU}}=\mathrm{TP}\times\mathrm{PP}\times\mathrm{DP}$ 推导（缺失字段按 1 计）；
+例如 $\mathrm{TP}=2$、$\mathrm{PP}=1$、$\mathrm{DP}=4$ 得 $2\times1\times4=8$ 张卡。当前默认推导未计入 PCP，含 PCP 的实验真实卡数是 $\mathrm{TP}\times\mathrm{PP}\times\mathrm{PCP}\times\mathrm{DP}$（第 09 章的 $W_{\mathrm{all\_dp}}$），应显式提供 GPU count。这些是对上游工具结果的解释限制，不是推荐照搬的估算方法。
 
-[源码] `vllm/benchmarks/sweep/plot_pareto.py` - `_infer_user_count`、`_infer_gpu_count`、
-`_prepare_records`
+[源码] `vllm/benchmarks/sweep/plot_pareto.py` - `_infer_user_count`、`_infer_gpu_count`、`_prepare_records`
 
 ### 10.20.4 扫参防止组合爆炸
 
@@ -1794,11 +1762,11 @@ GPU 数可由显式字段或 $n_{\mathrm{GPU}}=\mathrm{TP}\times\mathrm{PP}\time
 
 ## 10.21 回归验证：性能通过还不算完成
 
-> **本节先看：** 本节要回答：**回归验证：性能通过还不算完成**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+提速 15% 但输出被截断、显存缓慢泄漏，或者在波动 3% 的机器上设了 1% 的红线，都会让回归门禁失效。上线前需要按正确性、稳定性和性能三层逐关验收。
 
 ### 10.21.1 正确性层
 
-> **本节先看：** 下面先给出“正确性层”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+在宣称任何速度收益之前，先验证输出语义与数值没有走样：
 
 - greedy 输出与 token IDs；
 - sampling distribution 的统计测试；
@@ -1809,7 +1777,7 @@ GPU 数可由显式字段或 $n_{\mathrm{GPU}}=\mathrm{TP}\times\mathrm{PP}\time
 
 ### 10.21.2 稳定性层
 
-> **本节先看：** 下面先给出“稳定性层”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+短时间跑分正常不代表长时间线上不崩，至少用 soak 压测检查以下指标：
 
 - 长时间错误率与 timeout；
 - worker/EngineCore 是否重启；
@@ -1820,7 +1788,7 @@ GPU 数可由显式字段或 $n_{\mathrm{GPU}}=\mathrm{TP}\times\mathrm{PP}\time
 
 ### 10.21.3 性能层
 
-> **本节先看：** 下面先给出“性能层”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+性能验收不能只留一个平均吞吐数字，必须覆盖分布、分组和资源效率：
 
 - 不只比较 mean，保留原始样本；
 - 同时比较 p50/p95/p99/max；
@@ -1856,14 +1824,14 @@ GPU 数可由显式字段或 $n_{\mathrm{GPU}}=\mathrm{TP}\times\mathrm{PP}\time
 
 ## 10.22 报告与原始数据
 
-> **本节先看：** 本节要回答：**报告与原始数据**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+没有原始记录的跑分截图在两周后就无法复盘。本节给出单次实验的归档目录、元数据约定，以及跨版本复测前必须逐项核对的口径清单。
 
 ### 10.22.1 每次 run 的目录建议
 
-> **本节先看：** 下面的代码或调用链只保留“每次 run 的目录建议”的主干。阅读时依次寻找输入、状态变化和输出，暂时忽略辅助分支。
+把一次实验的命令、环境快照、原始逐请求结果和服务端日志放进同一个时间戳目录，方便事后复查或重新计算分位数：
 
 ```text
-run-2026-09-07T120000/
+run-YYYY-MM-DDTHHMMSS/
   command.txt
   environment.json
   workload.jsonl
@@ -1886,31 +1854,28 @@ run-2026-09-07T120000/
 - client queue 与 server queue 如何相关；
 - 一个新 SLO 下 goodput 是多少。
 
-逐请求 start time、TTFT、ITLs、E2EL、长度和错误使后续分析成为可能。
+逐请求 start time、TTFT、ITLs、E2EL、长度和错误使后续分析成为可能（`bench serve` 需开启 `--save-detailed` 才会保留逐请求列表）。
 
 ### 10.22.3 JSON 中必须携带 schema/version
 
-此版本 latency/throughput JSON 新增 `model_id`；serve 会脱敏 header 参数后打印或保存
-参数，仍须自行检查其他输出中是否含私密数据。这不改变计时边界或吞吐公式。
+`bench latency` 与 `bench throughput` 导出的 JSON 已包含 `model_id`；`bench serve` 在打印和导出参数前会通过 `redact_sensitive_namespace`（`vllm/benchmarks/lib/utils.py`）对 `--header` 等敏感字段脱敏，但仍须自行检查其他日志和响应内容是否含私密信息。
 
-指标字段会演进。至少保存工具 commit、命令、字段单位和 schema version，避免半年后把秒
-当毫秒、把 expected tokens 当 actual tokens。
+指标字段和默认行为会随上游演进。归档 JSON 时至少保存工具 commit、完整命令、字段单位和 schema version，避免半年后把秒当毫秒、把 expected tokens 当 actual tokens。
 
-### 10.22.4 跨版本比较前先看口径变化清单
+### 10.22.4 跨版本复测与口径核对清单
 
-把 v0.32.0 与 v0.33.0 的 benchmark 数字放在一起比较之前，先确认本章讲过的几处测量口径是否随版本变了，
-否则差异可能来自工具而不是引擎。下面五项都已包含在 v0.33.0 中，只涉及 `bench serve` 的测量与记录，不改变引擎行为：
+把两个不同 commit 或不同历史批次的 benchmark 数字放在一起比较之前，先逐项确认下面六条测量口径是否一致，否则看到的“性能波动”可能来自压测工具或默认配置，而不是推理引擎本身：
 
-| 变化 | 影响哪类比较 | 正文位置 |
+| 核对项 | 容易影响的指标 | 正文位置 |
 |---|---|---|
-| chat 流式只在带实质内容的事件上记 TTFT（#62341） | 跨版本 chat TTFT、ITL | 10.2.3 |
-| probe 请求用独立 session，`benchmark_duration` 先于停止 probe 计算（#60511） | 带 probe 的吞吐、request/s | 10.7.1、10.13.4 |
-| SSE 流不再对每个网络块 `strip()`（#51172） | 输出文本与 token 计数 | 10.2.3 |
-| 结果里新增服务端 `server_queue_times`、`server_ttfts`（#55809） | 与客户端 TTFT 对账 | 10.11.5 |
-| cuBLAS handle 先于显存快照创建（#61044） | 可用 KV 显存、启动日志里的 profile 数 | 10.9.1 |
+| 流式事件与分块规则（chat/responses 是否跳过仅含 `role` 或末尾 `usage-only` 消息、SSE 是否增量重组不提前 `strip()`） | chat/responses TTFT、ITL、输出文本与 token 计数 | 10.2.3 |
+| 预热与 prefix cache 隔离（ready check 与 `--num-warmups` 是否带独立 `cache_salt`，服务端是否接受） | 首请求 TTFT、冷/热缓存对照 | 10.7.1 |
+| probe 隔离与主时长终点（probe 是否走独立连接池、`benchmark_duration` 是否先于停 probe 结算） | 带 probe 的吞吐、probe 延迟 | 10.7.1、10.13.4 |
+| 默认采样与逐请求服务端指标（是否显式传 `--temperature=0`、客户端 TTFT 是否与 `server_ttft` 混为一谈） | 输出长度、可复现性、服务端/客户端对账 | 10.8.2、10.11.5 |
+| 启动显存基线与绑核策略（`Worker.init_device` 提前创建 cuBLAS/cuBLASLt handle、`ParallelConfig.numa_bind` 自动绑定策略） | 可用 KV 显存、CPU 亲和性与尾延迟 | 10.9.1、10.10.1 |
+| 失败与拒绝分类（服务在 `pause_generation` 的 `abort`/`wait` 模式或队列准入超限时返回 HTTP 503，而非排队等待） | 错误率、超时统计与容量上限 | 10.3.3、10.11.2 |
 
-v0.32.0→v0.33.0 与本章实验直接相关的破坏性变更是：暂停期间新请求返回 HTTP 503（[#51488](https://github.com/vllm-project/vllm/pull/51488)）。压测脚本若在 `pause_generation` 窗口内（`abort`、`wait` 模式）发请求，
-会得到 503 而不是排队等待，需要在报告里把这类失败与容量拒绝分开统计。
+跨版本复测最稳妥的做法，是**用同一份 benchmark 客户端脚本**分别压两个版本的服务端，并保存完整启动日志、`/metrics` 增量与 `--save-detailed` 原始 JSON。
 
 ---
 
@@ -1940,16 +1905,19 @@ Pareto dominance。
 ### 10.23.1 教学代码与真实 benchmark 的边界
 
 该脚本不会启动 vLLM、发送 HTTP 或测量 GPU。它用于让读者在 CPU 上验证指标公式，并分析
-逐 token 的教学 timestamps。若直接分析真实 benchmark 导出的 SSE 事件，必须额外
-提供服务端实际输出 token 数（`completion_tokens`）和适配器的末计时点
-（`last_response_time`），不能把事件条数当作 token 数。GPU 性能结论必须来自真实环境，记录在
+逐 token 的教学 timestamps。若直接分析真实 vLLM benchmark 导出的 SSE 事件，必须额外
+提供服务端实际输出 token 数（`completion_tokens`），不能把事件条数当作 token 数；而
+当前版本（`04493a58`）的 vLLM completions/chat/responses 流式适配器都在最后一个输出
+token 事件处结束 E2EL（末尾 usage-only 或终结帧不延长 E2EL），因此无需设置
+`last_response_time`——该参数仅作为可选覆盖项，用于兼容把末尾非 token 帧也计入 E2EL
+的旧版或非 vLLM 端点。GPU 性能结论必须来自真实环境，记录在
 [`experiments/ch10-optimization.md`](../../experiments/ch10-optimization.md)。
 
 ---
 
 ## 10.24 全书综合实验
 
-> **本节先看：** 本节要回答：**全书综合实验**。下面的小节会逐层拆开概念、运行过程和源码落点；第一次阅读先抓对象之间的关系，第二次再记类名、字段和分支。
+如果你手边有一台可用的 GPU 机器，下面八组实验把全书的调度、缓存、编译、图重放和分布式机制串成一条从易到难的实战路线：
 
 ### 实验 A：固定 batch 的 eager/compile/graph
 
@@ -1974,7 +1942,7 @@ throughput、goodput、p99 TTFT/TPOT、client queue、server queue。
 ### 实验 E：prefix cache
 
 固定公共 prefix 数、长度、重复次数和顺序，比较 cache off、cold on、warm on。用
-`prompt_tokens_by_source` 证明实际跳过了计算。
+`prompt_tokens_by_source` 与 `prompt_tokens_cached_by_source` 证明实际跳过了计算并核对缓存来源。
 
 ### 实验 F：多 GPU 扩展效率
 
@@ -1983,7 +1951,7 @@ throughput、goodput、p99 TTFT/TPOT、client queue、server queue。
 
 ### 实验 G：一次 profiler 归因闭环
 
-从 online p99 回溯到内部 queue/prefill/decode，再到 CPU/GPU timeline 和 component benchmark；
+从 online p99 回溯到内部 queue/prefill/decode 与 GPU 迭代耗时，再到 CPU/GPU timeline 和 component benchmark；
 实施一个单变量修改，复测并写出 Amdahl 一致性检查。
 
 ### 实验 H：长时间回归
@@ -1997,10 +1965,8 @@ throughput、goodput、p99 TTFT/TPOT、client queue、server queue。
 
 第一遍先完成前 5 题；余下题目是第二遍源码阅读的扩展题库，不要求一次做完。
 
-> **本节先看：** 下面先给出“练习题”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
-
-1. 某请求在客户端等待 semaphore 200 ms，发送后 300 ms 收到首 token，之后 4 个 token 的
-   间隔为 40/50/60/50 ms。计算 client queue、TTFT、E2EL、TPOT 和 ITL 样本。
+1. 某请求在客户端等待 semaphore 150 ms，发送后 420 ms 收到首 token，之后 5 个 token 的
+   间隔为 30/45/35/50/40 ms（假设每事件一个 token）。计算 client queue、TTFT、E2EL、TPOT 和 ITL 样本。
 2. 为什么把 total tokens/s 与 output tokens/s 混用会偏向长 prompt workload？
 3. 100 req/s 完成，但只有 70 req/s 同时满足 TTFT 与 TPOT SLO，应该怎样报告？
 4. 解释 `request_rate=inf` 与稳定 100 RPS 的差别。
@@ -2017,29 +1983,24 @@ throughput、goodput、p99 TTFT/TPOT、client queue、server queue。
 
 ## 10.26 常见误解与纠正
 
-> **本节先看：** 下面先给出“常见误解与纠正”的结论清单。先理解每一项为什么存在，再记参数名或实现细节。
+下面 16 条是压测与调优报告里最常踩的坑；每次发出结论前可以拿它快速自检：
 
-1. **误解：tokens/s 越高，用户体验越好。** 纠正：TTFT、ITL、尾延迟和 goodput 可能变差。
-2. **误解：平均延迟足够。** 纠正：排队系统的 p95/p99 往往决定 SLO。
-3. **误解：一次 benchmark 就能比较。** 纠正：需要 warmup、重复和噪声估计。
-4. **误解：第一次运行代表稳定态。** 纠正：model load、compile、capture 和 cache 都是一次性状态。
-5. **误解：warmup 越多越科学。** 纠正：warmup 必须匹配目标状态，并明确是否预热 cache。
-6. **误解：`request_rate=inf` 就是生产峰值。** 纠正：它近似一次性提交，不是随机稳态到达。
-7. **误解：max concurrency 就是服务器并发。** 纠正：它也可能在客户端拦截请求。
-8. **误解：TTFT 包含 client semaphore queue。** 纠正：当前 serve benchmark 单独记录该等待。
-9. **误解：一个 SSE chunk 永远是一个 token。** 纠正：backend 可能打包多个 tokens。
-10. **误解：TPOT 就是所有 ITL 的平均。** 纠正：TPOT 先按请求平均，样本权重不同。
-11. **误解：失败请求可以从 latency 报告忽略。** 纠正：这会造成幸存者偏差。
-12. **误解：GPU utilization 高说明优化成功。** 纠正：无效 padding 和通信也能让 GPU 很忙。
-13. **误解：profiler trace 中测得的吞吐可直接用于容量。** 纠正：profiling 自身有显著开销。
-14. **误解：微基准快 20%，端到端也快 20%。** 纠正：收益受热点占比和系统瓶颈转移限制。
-15. **误解：只改一个参数就不需要记录其他配置。** 纠正：环境漂移同样能改变结果。
-16. **误解：prefix hit rate 高一定节省同等比例时间。** 纠正：还取决于命中 token 数和剩余瓶颈。
-17. **误解：峰值 throughput 点就是生产配置。** 纠正：通常应选择饱和拐点左侧或 SLO frontier。
-18. **误解：性能通过后不必测正确性。** 纠正：少生成、丢请求或数值错误都能虚假提速。
-19. **误解：Pareto frontier 会自动选出唯一最佳配置。** 纠正：它只去掉被支配点，最终选择仍由 SLO
-    和成本权重决定。
-20. **误解：同名 metrics 在客户端与服务器含义相同。** 纠正：计时点、clock 和 token 分子可能不同。
+1. **误解：tokens/s 越高，用户体验越好。** 纠正：TTFT、ITL、尾延迟和 goodput 可能同时恶化。
+2. **误解：看平均延迟就够了。** 纠正：排队系统的 p95/p99 往往决定 SLO 是否达标。
+3. **误解：跑一次 benchmark 就能比较优劣。** 纠正：需要 warmup、交替重复和 CV 噪声估计。
+4. **误解：首轮运行代表稳态，或 warmup 越多越科学。** 纠正：model load、compile、capture 和 cache 都是一次性状态；warmup 必须匹配目标 shape 并写清缓存隔离方式。
+5. **误解：`request_rate=inf` 就是生产峰值。** 纠正：它近似一次性批量压入，不是随机稳态到达。
+6. **误解：max concurrency 就是服务器并发，且 TTFT 包含客户端排队。** 纠正：过低的客户端并发会在 semaphore 处拦截请求，而 `bench serve` 的 TTFT 不含客户端排队，需单列 `client_queue_time`。
+7. **误解：一个 SSE chunk 永远是一个 token，且 TPOT 等于所有 ITL 的平均。** 纠正：speculative decoding 等路径会把多 token 打进同一 chunk；TPOT 按请求先平均、ITL 按事件展平，两者权重不同。
+8. **误解：失败请求可以从延迟报告中剔除。** 纠正：只统计成功样本会造成幸存者偏差，必须同步报告失败数、错误码与超时策略。
+9. **误解：GPU utilization 高说明优化成功。** 纠正：无效 padding、低效 shape 和通信等待都能让 GPU 显得很忙。
+10. **误解：profiler run 里测得的吞吐可以直接当容量。** 纠正：profiling 本身有显著开销，量化性能必须用关闭 profiler 的 benchmark run。
+11. **误解：微基准快 20%，端到端就能快 20%。** 纠正：端到端收益受 Amdahl 热点占比和瓶颈转移限制。
+12. **误解：只改一个参数就不用记录环境与其他配置。** 纠正：commit、driver、NUMA 绑核和后台干扰同样能改变结果。
+13. **误解：prefix hit rate 高一定节省同等比例时间。** 纠正：还要看命中来源（本地 HBM 还是远端拉取）、命中 token 数和剩余瓶颈。
+14. **误解：峰值 throughput 点就是生产部署点。** 纠正：生产容量通常应选在饱和拐点左侧或满足 SLO 的 frontier 上。
+15. **误解：性能通过后就不必测正确性。** 纠正：少生成、提前截断、丢请求或数值异常都能制造“虚假提速”。
+16. **误解：Pareto frontier 会自动选出唯一最佳配置，且客户端与服务端同名指标口径一致。** 纠正：frontier 只剔除被支配点，最终取舍取决于 SLO 与成本权重；客户端与服务端指标的时钟、起止点和 token 分子均可能不同。
 
 ---
 
@@ -2067,23 +2028,20 @@ throughput、goodput、p99 TTFT/TPOT、client queue、server queue。
 建议按以下顺序阅读固定版本源码：
 
 1. `vllm/benchmarks/latency.py`：固定 batch、warmup 与 percentile。
-2. `vllm/benchmarks/throughput.py`：offline 请求构造、计时和 token 统计。
-3. `vllm/benchmarks/serve.py`：arrival process、concurrency、goodput 与结果聚合。
-4. `vllm/benchmarks/lib/endpoint_request_func.py`：客户端 start/TTFT/ITL/E2EL 时间戳。
+2. `vllm/benchmarks/throughput.py`：offline 请求构造、计时、prequeue 和 token 统计。
+3. `vllm/benchmarks/serve.py`：warmup `cache_salt` 隔离、arrival process、probe、goodput 与结果聚合。
+4. `vllm/benchmarks/lib/endpoint_request_func.py`：客户端 start/TTFT/ITL/E2EL 时间戳、`StreamedResponseHandler` 与服务端逐请求计时解析。
 5. `vllm/benchmarks/datasets/datasets.py`：random、ShareGPT、timed trace 与 prefix repetition。
-6. `vllm/benchmarks/sweep/param_sweep.py`：参数组合到 CLI。
-7. `vllm/benchmarks/sweep/serve_workload.py`：serial 到 batch 的 workload 探索。
-8. `vllm/benchmarks/sweep/plot_pareto.py`：每用户/每 GPU 与 frontier。
-9. `vllm/v1/metrics/stats.py`：Scheduler、request 和 prompt token stats。
-10. `vllm/v1/metrics/loggers.py`：日志与 Prometheus 指标定义和聚合。
-11. `vllm/v1/metrics/prometheus.py`：多进程 registry 生命周期。
-12. `vllm/v1/metrics/perf.py`：FLOPS/bytes 解析模型与 MFU。
-13. `vllm/config/profiler.py`、`vllm/profiler/wrapper.py`、
-    `vllm/v1/worker/gpu_worker.py`：profiler 配置、wrapper/factory 与 Worker 控制。
-14. `docs/contributing/profiling.md`：PyTorch、Proton、Nsight Systems 工作流。
-15. `benchmarks/benchmark_block_pool.py`、`benchmarks/benchmark_prefix_caching.py` 和
-    `benchmarks/attention_benchmarks/`：组件与 kernel 层实例。
-16. `tests/benchmarks/`：CLI、dataset adapter、sweep 和参数稳定性测试。
+6. `vllm/benchmarks/forward/main.py` 与 `vllm/benchmarks/startup.py`：固定 shape CUDA Graph 前向微基准与冷/热启动基准。
+7. `vllm/benchmarks/sweep/param_sweep.py`、`vllm/benchmarks/sweep/serve.py`、`vllm/benchmarks/sweep/serve_workload.py` 与 `vllm/benchmarks/sweep/plot_pareto.py`：扫参、warmup/容错控制、workload 探索与 Pareto 绘图。
+8. `vllm/v1/metrics/stats.py` 与 `vllm/v1/metrics/cache_hit_source.py`：Scheduler、request、prompt token 与缓存来源统计。
+9. `vllm/v1/worker/iteration_timing.py`、`vllm/v1/metrics/iteration_workload.py` 与 `vllm/config/vllm.py`（`gpu_iteration_timing`）：非阻塞 CUDA event GPU 迭代计时与调度/排队负载快照。
+10. `vllm/v1/metrics/loggers.py`、`vllm/v1/metrics/prometheus.py` 与 `vllm/entrypoints/generate/base/serving.py`：日志、Prometheus 指标定义、多进程 registry 与逐请求服务端计时。
+11. `vllm/v1/metrics/perf.py`：FLOPS/bytes 解析模型与 MFU。
+12. `vllm/config/profiler.py`、`vllm/profiler/wrapper.py`、`vllm/entrypoints/serve/profile/api_router.py`、`vllm/distributed/utils.py` 与 `vllm/v1/worker/gpu_worker.py`：profiler 配置、wrapper/factory、session 覆盖、六维 rank 命名与 Worker 控制。
+13. `docs/contributing/profiling.md`：PyTorch、Proton、Nsight Systems 与 Python/GC profiling 工作流。
+14. `benchmarks/benchmark_block_pool.py`、`benchmarks/benchmark_prefix_caching.py` 和 `benchmarks/attention_benchmarks/`：组件与 kernel 层实例。
+15. `tests/benchmarks/`：CLI、dataset adapter、sweep 和参数稳定性测试。
 
 指标教学代码的 CPU 测试通过。
 当前机器没有可用的 NVIDIA GPU vLLM
@@ -2095,16 +2053,15 @@ throughput、goodput、p99 TTFT/TPOT、client queue、server queue。
 先用自己的话回答下面三个问题，再展开线索。前面的源码追踪题和设计题留作第二遍
 阅读；不需要第一次就掌握所有硬件与功能分支。
 
-1. 请求在发送前等了 0.2 秒，计时起点后 0.3 秒见首 token，共 5 token，末事件在 0.5 秒：TTFT、TPOT 和额外客户端等待各是多少？
+1. 请求在发送前等了 0.12 秒，计时起点后 0.45 秒见首 token，共输出 9 个 token，最后一个输出 token 事件在计时起点后 0.93 秒到达：TTFT、TPOT 和额外客户端等待各是多少？
 2. 改动后 output tokens/s 上升，但输出明显变短且 timeout 增多，可以宣称性能优化成功吗？
 3. profile 显示 kernel 很快，为什么用户仍可能等很久？下一步应查看哪些边界？
 
 <details>
 <summary>答题线索</summary>
 
-1. TTFT 为 0.3 秒，TPOT 为 0.05 秒/token，发送前等待 0.2 秒单独记录；这里是假设每事件一 token 的教学例子。
+1. TTFT 为 0.45 秒，TPOT 为 `(0.93 - 0.45) / (9 - 1) = 0.06` 秒/token（E2EL 为 0.93 秒），发送前等待 0.12 秒作为客户端排队时间单独记录；这里是假设每事件一 token 且以最后一个输出 token 事件作为末计时点的教学例子。
 2. 不能。工作量与成功样本分布已改变；应固定请求和停止条件，同时报告失败率、长度、正确性与尾延迟。
 3. 还可能有客户端或服务端排队、输入准备、RPC、D2H、输出处理和网络等待。按同一请求的时间戳定位，不能把 kernel 时间当作端到端时间。
 
 </details>
-

@@ -26,9 +26,8 @@ class SelectionTest(unittest.TestCase):
             "ExecutorWithExternalLauncher",
         )
         self.assertEqual(select_executor_backend("pkg.Custom"), "pkg.Custom")
-        # v0.33.0 removed the legacy Ray executor and its selection switch.
-        with self.assertRaises(TypeError):
-            select_executor_backend("ray", use_ray_v2=False)
+        with self.assertRaises(ValueError):
+            select_executor_backend("unknown")
 
     def test_registry_uses_first_supported_architecture(self):
         registry = {"LlamaForCausalLM": "llama:LlamaForCausalLM"}

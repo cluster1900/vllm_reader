@@ -1,15 +1,8 @@
 # 第 07 章实验：从 SchedulerOutput 到 ModelRunnerOutput
 
-2026-10-08 复跑：本章 CPU 教学程序与测试结果见
-[全项目文档复核记录](../meta/full-document-review-2026-10-08.md)。以下历史观察保留原日期；
-待执行的 GPU 步骤仍是实验方案，不表示已经运行。
-
-2026-09-08 全书复核补记：本地 CPU 重跑的版本、环境、命令与结果统一记录在
-[全书检查报告](../meta/full-book-review-2026-09-08.md)。下文历史输出保留原日期；GPU
-实验表格是待执行模板，空白不代表零值或测试通过。
-
-本实验绑定 vLLM commit `5893426b88f7b3cd21101d194eb1c6f0a6f0e27b`，目标是分层验证执行栈，
-而不是只记录一次端到端耗时。
+本实验绑定 vLLM commit `04493a58325153c58b373ef0546ddc87a6ef036a`，目标是分层验证执行栈，
+而不是只记录一次端到端耗时。下文的 CPU 契约程序与单元测试已可在无 GPU 环境运行；
+GPU 实验步骤与结果模板属于待执行方案，不表示已在真实 GPU 上运行。
 
 ## A. 无 GPU 契约实验
 
@@ -23,8 +16,8 @@ python3 -m unittest tests.test_ch07_execution_pipeline -v
 ## B. 静态确认 Executor 与 Runner
 
 记录 `distributed_executor_backend`、Executor/Worker class、环境变量是否显式设置、
-实际 Runner class（现在只可能是 MRV2 的 `GPUModelRunner`）。同时记录 `VLLM_USE_V2_MODEL_RUNNER`
-是否被设置：设为 `1` 只会警告，设为其他值会在 `Platform.validate_environ` 抛 `ValueError`。
+实际 Runner class（GPU 路径统一使用 `GPUModelRunner`）。同时记录是否设置了已废弃的
+`VLLM_USE_V2_MODEL_RUNNER`（设为 `1` 会打印警告，设为其他值会在 `Platform.validate_environ` 抛 `ValueError`）。
 
 ## C. 启动与显存会计
 
@@ -41,16 +34,16 @@ available KV memory and block count
 actual graph pool memory after capture
 ```
 
-验证 `available KV = requested - non-KV - applied graph estimate`。若显式使用
+验证 `available KV = requested - non-KV - applied graph estimate`（固定分配路径）；若默认开启了
+`enable_extensible_kv_cache`，则另记录 warmup/capture 后测得的最终 block 数。若显式使用
 `kv_cache_memory_bytes`，标记为手工容量，不与自动预算直接比较。
 
-## D. MRV2 golden-output run
+## D. Golden-output 基线验证
 
-MRV1 已随 #63373 删除，不能再在同一份源码里做 MRV1/MRV2 对照（需要对照时必须分别检出 v0.33.0 与
-`05caae03` 两份 vLLM，那是跨版本对照，不是同一 revision 内的实验）。本节只在 `05caae03` 上固定输出：
+在固定基线 `04493a58` 上先固定输出，再做优化或功能组合对照：
 
 ```bash
-# MODEL 指向一个 MRV2 支持的模型；先完成预热，再保存结果。
+# MODEL 指向目标模型；先完成预热，再保存结果。
 MODEL=/path/to/model
 vllm bench latency --model "$MODEL" --input-len 128 --output-len 32 --batch-size 1
 ```
@@ -68,8 +61,8 @@ prepare、forward、sample、D2H、峰值显存与 block 数。若某个组合�
 普通无输出聚合器路径预期所有参与 rank 执行、selected rank 提供回复；KV/encoder
 connector 聚合器启用时会收集多 rank 回复再合并。
 
-PP 额外记录 layer 范围、`IntermediateTensors` keys/shape/dtype、send/receive events、上一轮 send wait、
-last-rank logits/sample 和 sampled-token broadcast。非末 rank 的空输出不是失败。
+PP 额外记录 layer 范围、实际 `PPTransport`（`CopyEngineTransport` 或 `NcclTransport`）、`IntermediateTensors` keys/shape/dtype、send/receive events、上一轮 `wait_sends()`、
+last-rank logits/sample 和 `PPHandler` 的 sampled-token broadcast。非末 rank 的空输出不是失败。
 
 ## F. 分离 step 时间
 

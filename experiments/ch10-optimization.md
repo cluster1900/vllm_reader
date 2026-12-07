@@ -1,15 +1,9 @@
 # 第10章性能实验与优化报告
 
-2026-10-08 复跑：本章 CPU 教学程序与测试结果见
-[全项目文档复核记录](../meta/full-document-review-2026-10-08.md)。以下历史观察保留原日期；
-待执行的 GPU 步骤仍是实验方案，不表示已经运行。
-
-2026-09-08 全书复核补记：本地 CPU 重跑的版本、环境、命令与结果统一记录在
-[全书检查报告](../meta/full-book-review-2026-09-08.md)。下文历史输出保留原日期；GPU
-实验表格是待执行模板，空白不代表零值或测试通过。
-
-> 这是待填写的性能实验模板。每个 treatment 只改变已声明的因素，
-> 所有结果同时经过性能与正确性门槛。
+> 本文件是待填写的性能实验模板（绑定 vLLM commit
+> `04493a58325153c58b373ef0546ddc87a6ef036a`）。当前机器仅通过了无 GPU 的
+> `examples/ch10_benchmark_reasoning.py` 指标教学测试；空白表格不代表零值或已通过，
+> 每个 treatment 只改变已声明的因素，所有真实运行结果须同时经过性能与正确性门槛。
 
 ## 1. 问题与假设
 
@@ -28,12 +22,12 @@
 |---|---|
 | 日期 | |
 | Reader commit / dirty diff | |
-| vLLM commit / dirty diff | `5893426b88f7b3cd21101d194eb1c6f0a6f0e27b` / |
+| vLLM commit / dirty diff | `04493a58325153c58b373ef0546ddc87a6ef036a` / |
 | 模型 revision | |
 | tokenizer revision | |
 | quantization / KV dtype | |
 | GPU / 数量 / 拓扑 | |
-| CPU / NUMA / RAM | |
+| CPU / NUMA / RAM（含 `numa_bind`） | |
 | Driver / CUDA / PyTorch | |
 | 容器或依赖 lock | |
 | power / clock policy | |
@@ -65,14 +59,15 @@
 | 项目 | 记录 |
 |---|---|
 | cold / steady-state | |
-| warmup 请求及 shape | |
+| warmup 请求及 shape（是否带独立 `cache_salt` 隔离前缀缓存） | |
 | prefix cache 初始状态 | |
 | compile cache 状态 | |
 | CUDA Graph capture 状态 | |
 | 是否包含 detokenize | |
 | TTFT 起止点 | 请求函数内 `session.post` 调用前计时点 → 首个被适配器计入的事件 |
-| E2EL 起止点 | 同一计时起点 → 适配器规定的末事件（记录是否含 usage-only） |
+| E2EL 起止点 | 同一计时起点 → 最后一个输出 token 事件（当前 vLLM `04493a58` 流式适配器末尾 usage-only / 终结帧不延长 E2EL；若测非 vLLM 端点须注明差异） |
 | client queue 是否单列 | |
+| `--enable-logging-iteration-details` / GPU 迭代计时 | |
 | profiler 是否开启 | |
 
 ## 5. Baseline 重复结果

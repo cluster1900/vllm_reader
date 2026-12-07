@@ -119,3 +119,24 @@
 - 当前基线仍为 005（main `05caae03`）；不切换基线、不改写章节正文。最新 GitHub Release 仍是 v0.33.0，最近 git tag 仍是 `v0.34.0rc0`，没有新 tag。
 - 跟踪范围：vLLM `main` `05caae03c20f69436ff7ec23ded339ea104f1a01`..`db1a63c17812a14f14ec5f21bc0a33eaa5c31a25`（#65996，2026-11-10 10:32 SGT），8 个提交。这是第二波（B6–B8，#15–#18）合入后恢复的 main 跟踪，接续 [2026-10-30 记录](main-tracking-2026-10-30.md)。
 - 逐条 SHA/PR、受影响章节与升级动作见[main 跟踪记录](main-tracking-2026-11-10.md)：区间内必须修正 0 条；另有 1 条区间外既有事实错误（ch06 §6.10：`compute_mm_prefix_ranges` 另有 `cpu/model_states/default.py:135` 调用），已在本改正文小批作为第一项修正；后续批次 4 条（#65996、#63432、#65983、#64715）；仅清单 4 条。`db1a63c17` 只是快照截止点，之后上游已有 #64403、#64001，归入下一个跟踪区间。
+
+## 阅读基线 006：vLLM main `04493a58`（2026-12-07 全书升级与初学者精简）
+
+- Repository: `vllm-project/vllm`
+- Branch: `main`（detached HEAD 检出；领先前一基线 `05caae03` 2001 个提交，位于 `v0.34.0` 与 `v0.35.0rc2` 之后）
+- Commit: `04493a58325153c58b373ef0546ddc87a6ef036a`（2026-12-07 10:36:48 UTC；标题 `[Bugfix] Preserve attention sinks in FlashAttention DCP (#67206)`）
+- Dirty: `false`
+- Python 要求：仍为 `>=3.11,<3.15`（`pyproject.toml` `requires-python`）
+- 本轮主要上游事实更新：
+  - Ch01：移除已删除的 `has_topp_only_rows` / `_apply_topp_split`（改用精确 Triton `apply_top_k_top_p_triton`）；替换零调用死代码 `layers/utils.py::apply_penalties` 为 `vllm/v1/worker/gpu/sample/penalties.py`；修正 `LlamaForCausalLM.compute_logits_local` 归属。
+  - Ch02：更新 `BaseRenderer` 中 `media_io_kwargs` 前移至 `tokenize_prompts` 之前、`VLLMValidationError` 解除单 structured-output 后端锁定、`_trim_surplus_tokens` 与 `EngineCoreOutputs.packed_logprobs` 拆分，修正误放的 abort 时序图与 12 个单元测试计数。
+  - Ch03：更新 `max_concurrent_batches = PP + async_scheduling_depth - 1`、`_initialize_kv_caches`（`get_kv_cache_layer_configs`、`resolve_mamba_block_size`、`notify_kv_cache_ready`，移除已删除的 `SimpleCPUOffloadConnector` 写回）、`pause_generation(mode="keep")` 保留 MM 缓存、`ThreadedWatchDog.dump_stack` 改用 `sys._current_frames()`、`step_with_batch_queue`（`should_schedule()`、`_wait_for_new_request`、`self.deferred_step`）与 `/health_generate`。
+  - Ch04：移除已删除的 `use_eagle_block_drop` 与 `mamba_cache_mode`；更新 `num_output_placeholder_steps` 对 `_drafts_unused` 的影响、跨 DP `PrefillHold`（`dp_prefill_hold.py`）、`PPMicrobatchCap`（`pp_utils.py`）、`should_schedule()`、`async_kv_waiting`、调度期 `_free_encoder_inputs` / `_plan_encoder_inputs` 与 `SchedulerOutput` 新字段。
+  - Ch05：重构为最新两轴模型——物理布局 `KVCacheSpec` 与生命周期策略 `ManagerConfig`（组合为 `KVCacheLayerConfig` 并按 `KVCacheGroup` 分组，移除已删除的 `FullAttentionSpec`/`SlidingWindowSpec`/`KVCacheGroupSpec`/`get_mamba_prefill_checkpoint_position`/`check_enough_kv_cache_memory`）；删除已移除的 EAGLE block drop，简化为统一 lookahead hash + `get_reusable_prefix_length` + Mamba detached prefill checkpoint；更新 `ExtensibleKVCache` 与 `Platform._preferred_block_size_for_backends`。
+  - Ch06：删除已移除的 `AttentionGroup.map_to_kernel_slot_mapping` / `_kernel_slots_kernel`；修正 `StagedWriteTensor`/`FusedStagedWriter` 统一走 `UvaBufferPool`（消除正文自相矛盾）；改用 `KVCacheGroup.sliding_window_reach` / `SlidingWindowManager.sliding_window_reach`；修正 `FlashAttentionBackend` 特殊块大小规则（SM90 + FP8 KV + `head_size==512` + FA4 为 64）以及 INFO/DEBUG 后端日志口径。
+  - Ch07：修正 `compute_fly_entropy` 为 top-$k$ 重新归一化并除以 $\ln k$ 的 $[0, 1]$ 归一化熵并重算全部算例；修正 `StagedWriteTensor` 图文与 `use_dense_all_token_ids`；更新 PP 传输至 `vllm/distributed/pp_transport/`（`PPTransport` / `CopyEngineTransport` / `NcclTransport` / `AsyncIntermediateTensors`）；更新 `Worker._validate_triton`、`masked_token_ids`、`DraftTokensHandler` 与 DBO `all-reduce-overlap`；删除错误的“opt-in 注释”说法与已移除的 `get_simple_cpu_offload_num_blocks`。
+  - Ch08：更新 `async_scheduling_depth` 与 `self.deferred_step`、`CudaGraphManager.capture`（移除 `warmup` 参数、FULL 捕获改用 `CUDAGraphMode.FULL`）、`Platform.get_cudagraph_capture_defaults` / `CUDAGraphCaptureDefaults`、移除已删除的 `use_kda_recoverssm` 过滤、补充 `max_num_reqs * max_model_len` 上限与 SP+PP `intermediate_tensor_rows` 切片、修复 `8.16.2 → 8.16.3` 标题编号断层。
+  - Ch09：重构 PP 通信为 `vllm/distributed/pp_transport/`（`CopyEngineTransport`/`CopyEngineBroadcast` 与 `NcclTransport`/`NcclBroadcast`）；更新 `all2all_backend="auto"` 默认值与 `mooncake_ep`、`sync_dp_state` 三元组（支持 `PrefillHold`）、DBO `all-reduce-overlap`、`PCPManager.validate_config`（移除错误 ROCm DeepSeek-V4.1 禁用说法）、`adjust_dcp_kv_cache_interleave_size`（`NixlPullConnector` / `MoRIIOConnector`）与排序后的 DCP group。
+  - Ch10：更新 `vllm bench serve` warmup/ready-check 独立 `cache_salt` 前缀缓存隔离、新增非阻塞 GPU 迭代计时（`vllm/v1/worker/iteration_timing.py`）与工作负载快照（`vllm/v1/metrics/iteration_workload.py`）、补全 profiler rank 后缀中的 `PCP` 坐标并合并分散的 Prometheus 指标表。
+- 初学者可读性精简：全书删除所有“已在本书基线中、未在正文展开的变化”补丁框、第 07/08 章 `v0.32.0 → v0.33.0 变更核验表`、已删除 MRV1 / `RayDistributedExecutor` / Cascade Attention 等历史考古段落及海量内联 PR/短 SHA 噪音，统一以当前基线的清晰教学叙事呈现。
+- 验证范围：十章源码映射、静态引用、数学/符号测试、CPU 教学程序与单元测试、多轮独立复核均已执行；真实 NVIDIA GPU / NCCL / 多机实验仍未运行，十章继续保持 `draft` / `runtime_verified: false`。

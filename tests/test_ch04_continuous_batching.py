@@ -145,6 +145,68 @@ class ContinuousBatchingTest(unittest.TestCase):
         self.assertEqual(output.scheduled, ())
         self.assertEqual([r.request_id for r in scheduler.waiting], ["long", "short"])
 
+    def test_priority_preemption_shifts_index_without_skipping_next(self):
+        scheduler = TeachingScheduler(
+            max_num_scheduled_tokens=20,
+            max_num_seqs=3,
+            kv_capacity_tokens=12,
+            policy=SchedulingPolicy.PRIORITY,
+            reserve_full_prompt=False,
+        )
+        low = Request("low", 4, 3, arrival_step=0, priority=5)
+        high = Request("high", 3, 3, arrival_step=1, priority=0)
+        mid = Request("mid", 3, 3, arrival_step=1, priority=1)
+        scheduler.add_request(low)
+        scheduler.add_request(high)
+        scheduler.add_request(mid)
+
+        scheduler.step()  # low prefills 4 -> kv=4/12
+        scheduler.step()  # low d1, high p3, mid p3 -> kv=11/12, running=[low, high, mid]
+        # Step 2: low fits at index 0 (kv=12/12); high at index 1 preempts low
+        # (victim_index=0 < index=1), so index must decrement to keep mid from
+        # being skipped in the same step.
+        output = scheduler.step()
+
+        self.assertEqual(output.preempted, ("low",))
+        self.assertEqual(output.num_scheduled_tokens, {"high": 1, "mid": 1})
+        self.assertEqual(low.status, RequestStatus.PREEMPTED)
+        self.assertEqual(low.num_computed_tokens, 0)
+
+        scheduler.run()
+        self.assertTrue(
+            all(r.status == RequestStatus.FINISHED for r in (low, high, mid))
+        )
+
+    def test_priority_self_preemption_continues_to_higher_priority(self):
+        scheduler = TeachingScheduler(
+            max_num_scheduled_tokens=20,
+            max_num_seqs=3,
+            kv_capacity_tokens=11,
+            policy=SchedulingPolicy.PRIORITY,
+            reserve_full_prompt=False,
+        )
+        low = Request("low", 4, 3, arrival_step=0, priority=5)
+        high = Request("high", 3, 3, arrival_step=1, priority=0)
+        mid = Request("mid", 3, 3, arrival_step=1, priority=1)
+        scheduler.add_request(low)
+        scheduler.add_request(high)
+        scheduler.add_request(mid)
+
+        scheduler.step()  # low prefills 4 -> kv=4/11
+        scheduler.step()  # low d1, high p3, mid p3 -> kv=11/11, running=[low, high, mid]
+        # Step 2: low at index 0 self-preempts; PRIORITY must continue (not break)
+        # so higher-priority requests behind it can use the freed KV immediately.
+        output = scheduler.step()
+
+        self.assertEqual(output.preempted, ("low",))
+        self.assertEqual(output.num_scheduled_tokens, {"high": 1, "mid": 1})
+        self.assertEqual(low.status, RequestStatus.PREEMPTED)
+
+        scheduler.run()
+        self.assertTrue(
+            all(r.status == RequestStatus.FINISHED for r in (low, high, mid))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -141,7 +141,7 @@ class ParallelTopology:
                 for pcp in range(self.pcp)
             ]
             return [
-                traversal[i : i + self.dcp]
+                sorted(traversal[i : i + self.dcp])
                 for i in range(0, len(traversal), self.dcp)
             ]
         raise ValueError(f"unknown parallel axis: {axis}")
@@ -276,7 +276,7 @@ def pcp_decode_owners(
 
 
 def pcp_dual_chunk_assignment(num_tokens: int, pcp_size: int) -> list[list[int]]:
-    """Assign the two mirrored prefill chunks used by MRV2 PCPManager."""
+    """Assign the two mirrored prefill chunks used by PCPManager."""
 
     if num_tokens < 0 or pcp_size < 1:
         raise ValueError("invalid token or PCP count")
@@ -440,7 +440,12 @@ def choose_dp_engine(
 def collective_time_us(
     payload_bytes: int, latency_us: float, bandwidth_gbps: float, phases: int = 1
 ) -> float:
-    """Simple alpha-beta teaching model, not a collective implementation."""
+    """Simple alpha-beta teaching model, not a collective implementation.
+
+    Note: ``bandwidth_gbps`` is in gigabits per second (Gb/s), NOT GB/s
+    (for example, 400 GB/s = 3200.0 Gb/s). ``payload_bytes * 8`` converts
+    bytes to bits before dividing by ``bandwidth_gbps * 1_000`` (bits/us).
+    """
 
     if payload_bytes < 0 or latency_us < 0 or bandwidth_gbps <= 0 or phases < 1:
         raise ValueError("invalid communication model")
