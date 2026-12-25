@@ -3,14 +3,14 @@ title: "第06章 PagedAttention 与 Attention Backend"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "分页 KV 寻址、block table、slot mapping、attention metadata、backend 选择和当前 FlashAttention 路径"
 prerequisites:
   - 第01章
@@ -34,7 +34,7 @@ CUDA kernel。**它首先是一套“逻辑序列连续、物理 KV 分页”的
 FlashInfer、Triton 和平台专用实现都消费分页 KV；仓库中的 `vllm/v1/attention/ops/paged_attn.py`
 只是特定路径使用的薄 helper，并不是所有 GPU 路径的统一入口。
 
-本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，2026-12-07 核对），
+本章绑定源码 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，2026-12-25 核对），
 继续使用三种证据标签：
 
 - **源码事实**：能在固定 revision 的实现或测试中直接定位。
@@ -555,16 +555,16 @@ flowchart TD
   run 只有 3 个，共享缓冲第 3～7 行仍留着上一轮的旧 block ID（对应物理块可能已释放并分给别的请求）。
   `get_dummy_block_tables()` 和使用默认共享缓冲的 `gather_block_tables()` 都会把清零范围扩大到
   `max(num_rows, _num_dirty_rows)`，再把 `_num_dirty_rows` 更新为本步有效请求数（调用方传入外部 `out`
-  缓冲时则不修改共享行）；`clear_input_block_tables()` 负责整体清零并重置计数。
+  缓冲时则不修改共享行）。脏行清零内联在这两处，不再另设独立的整表清零入口。
 - **保护二（无效请求屏蔽）：** `_compute_slot_mappings_kernel` 会检查 `is_real_req = req_state_idx >= 0`：
   当 `idx_mapping == -1`（dummy 或 CUDA Graph padding 请求）时，kernel 绝不读取负数行，直接输出
   `PAD_SLOT_ID`。
 
 上游测试 `test_get_dummy_block_tables_returns_zeroed_rows`、`test_shared_block_tables_clear_rows_from_larger_batch`、
-`test_external_block_table_output_preserves_shared_rows` 与 `test_clear_input_block_tables_drops_stale_entries`
+`test_external_block_table_output_preserves_shared_rows`
 分别固定了地址稳定性和脏行清零契约。
 
-[源码] `vllm/v1/worker/gpu/block_table.py` - `BlockTables.get_dummy_block_tables`、`gather_block_tables`、`clear_input_block_tables`、`_compute_slot_mappings_kernel`
+[源码] `vllm/v1/worker/gpu/block_table.py` - `BlockTables.get_dummy_block_tables`、`gather_block_tables`、`_compute_slot_mappings_kernel`
 
 ### 6.6.4 滑窗组：窗口之外的表项在 gather 时换成 null block
 
@@ -1020,12 +1020,14 @@ flowchart TD
 > 只有 Mamba 满足菱形全部三个条件时才会走右侧复用快速路径；普通 attention 层总是走左侧 `AttentionGroup`
 > 的正常 build 路径。
 
+若打开 `cache_config.kv_sharing_fast_prefill`，且当前没有启用 PCP，模型末尾又有一段只共享 KV、自己不再写新 KV 的层，`init_attn_backend()` 会把这些层换成 `AttentionBackend.get_fast_prefill_backend_cls()` 给出的 fast prefill backend。`FastPrefillHelper.prepare()` 只在“本步有 prefill、不是 FULL graph、不是多 ubatch、也没有 LoRA”时武装这条路径，让 prefill 可以在生成 KV 的层之后提前结束。decode、CUDA Graph 捕获或 PCP 路径仍走原来的 backend。
+
 **设计含义：** metadata 构造位于每轮热路径上。持久 buffer、设备端长度计算和复用快速路径都不是零碎技巧，
 而是避免热路径出现隐式 CPU-GPU 同步和临时内存分配的关键设计。
 
 [源码] `vllm/v1/worker/gpu/model_runner.py` - `GPUModelRunner.prepare_attn`
 
-[源码] `vllm/v1/worker/gpu/attn_utils.py` - `build_attn_metadata`
+[源码] `vllm/v1/worker/gpu/attn_utils.py` - `build_attn_metadata`、`FastPrefillHelper`、`get_kv_sharing_fast_prefill_eligible_layers`
 
 [源码] `vllm/v1/worker/cpu/standalone_model_runner.py` - `prepare_attn`
 
@@ -1652,7 +1654,7 @@ DCP 和 CUDA Graph，只用来验证地址与选择契约，不能用来估算 G
 在上游 vLLM 仓库中，GPU 侧关键契约由 `tests/v1/worker/test_gpu_block_table.py` 固定，包括多组融合写入
 保留原始 manager ID（`test_block_tables_apply_staged_writes_fuses_kv_groups`）、跨多块并行写入
 （`test_block_tables_fused_write_spans_multiple_chunks`）、共享缓冲旧行清零
-（`test_shared_block_tables_clear_rows_from_larger_batch`、`test_clear_input_block_tables_drops_stale_entries`）、
+（`test_shared_block_tables_clear_rows_from_larger_batch`）、
 滑窗窗口外表项置 0（`test_gather_block_tables_nulls_blocks_below_sliding_window`）、仅对
 `dcp_sharded=True` 组做局部位置换算（`test_dcp_slot_mapping_only_shards_sharded_groups`）以及 dummy table
 清零与地址稳定性（`test_get_dummy_block_tables_returns_zeroed_rows`）。这些是 GPU 测试，当前无 CUDA
@@ -1745,7 +1747,7 @@ DCP 和 CUDA Graph，只用来验证地址与选择契约，不能用来估算 G
 
 - `vllm/v1/kv_cache_interface.py`：`get_block_table_width`、`KVCacheGroup.sliding_window_reach`、`is_quantized_kv_cache`、`create_kv_cache_views`
 - `vllm/v1/core/single_type_kv_cache_manager.py`：`SlidingWindowManager.sliding_window_reach`
-- `vllm/v1/worker/gpu/block_table.py`：`make_slot_mappings`、`BlockTables`（`append_block_ids`、`apply_staged_writes`、`gather_block_tables`、`get_dummy_block_tables`、`clear_input_block_tables`、`compute_slot_mappings`）、`_gather_block_tables_kernel`、`_compute_slot_mappings_kernel`
+- `vllm/v1/worker/gpu/block_table.py`：`make_slot_mappings`、`BlockTables`（`append_block_ids`、`apply_staged_writes`、`gather_block_tables`、`get_dummy_block_tables`、`compute_slot_mappings`）、`_gather_block_tables_kernel`、`_compute_slot_mappings_kernel`
 - `vllm/v1/worker/cpu/block_table.py`：`CPUBlockTables`
 - `vllm/v1/worker/gpu/buffer_utils.py`：`UvaBuffer`、`NonUvaBuffer`、`UvaBufferPool`、`StagedWriteTensor.apply_write`、`FusedStagedWriter.apply`、`_num_write_chunks`、`_apply_write_kernel`
 - `vllm/v1/worker/utils.py`：`AttentionGroup`（`create_metadata_builders`、`map_to_kernel_block_table`、`map_kv_cache_to_kernel_blocks`、`build_metadata`）、`prepare_kernel_block_sizes`、`map_kv_caches_to_kernel_blocks`
@@ -1756,7 +1758,7 @@ DCP 和 CUDA Graph，只用来验证地址与选择契约，不能用来估算 G
 
 - `vllm/v1/worker/gpu/model_runner.py`：`GPUModelRunner.prepare_inputs`、`prepare_attn`
 - `vllm/v1/worker/gpu/input_batch.py`：`_prepare_pos_seq_lens_kernel`
-- `vllm/v1/worker/gpu/attn_utils.py`：`init_attn_backend`、`init_kv_cache`、`build_attn_metadata`
+- `vllm/v1/worker/gpu/attn_utils.py`：`init_attn_backend`、`init_kv_cache`、`build_attn_metadata`、`FastPrefillHelper`
 - `vllm/v1/worker/gpu/model_states/default.py`：`DefaultModelState.add_request`、`prepare_attn`
 - `vllm/v1/worker/cpu/standalone_model_runner.py`、`vllm/v1/worker/cpu/attn_utils.py`、`vllm/v1/worker/cpu/model_states/default.py`：CPU 侧同构的 `prepare_attn` 与 `build_attn_metadata`
 - `vllm/v1/attention/backends/utils.py`：`compute_mm_prefix_ranges`、`build_doc_range_segments`

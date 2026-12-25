@@ -3,14 +3,14 @@ title: "第05章 KV Cache 内存管理"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "KV Cache 两轴抽象与分组、显存初始化与可扩展提交、block 生命周期、prefix caching、partial-tail CoW 与基础 offload 边界"
 prerequisites:
   - 第01章
@@ -33,7 +33,7 @@ KV Cache 不是一个 Python 字典，也不只是一块 GPU tensor。阅读当�
 3. EngineCore 中代表物理页所有权的 `KVCacheBlock` 元数据；
 4. 每个请求按逻辑 token 顺序维护的 block table。
 
-本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，2026-12-07 核对源码引用）。文中区分三种证据：
+本章绑定源码 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，2026-12-25 核对源码引用）。文中区分三种证据：
 
 - **源码事实**：能在当前锁定 revision 的实现或测试中直接定位。
 - **设计含义**：由多处源码事实共同推出的系统解释。
@@ -471,7 +471,7 @@ flowchart LR
         M3["ChunkedLocalAttentionManager: 局部块回收"]
         M4["MambaManager: 递推状态与 checkpoint"]
         M5["CircularBufferManager: 每请求固定 1 块环形缓存"]
-        M6["CrossAttentionManager / HiSparseSourceManager"]
+        M6["CrossAttentionManager / HiSparseHostManager"]
     end
     Axis1 --> LC["KVCacheLayerConfig = spec + manager_config"]
     Axis2 --> LC
@@ -489,8 +489,8 @@ flowchart LR
 | 物理规格 | `HiddenStateCacheSpec` | 供 `extract_hidden_states` 提取隐藏状态，独立分组不混入普通 attention |
 | 物理规格 | `MambaSpec` | 继承 `MultiComponentSpec`，将 conv（短卷积历史） / SSM（状态空间递推状态）等多个状态张量打包成一页 |
 | 物理规格 | `HiSparsePageSpec` | 供 HiSparse（分层稀疏 KV 缓存，支持热点块驻留 GPU、其余块常驻主机内存）自管原始页 |
-| 分配策略 | `FullAttentionManager` | 保留全部可见历史 K/V，支持细粒度前缀查找；衍生子类含 `SinkFullAttentionManager`、`RSWAManager`（Reference Sliding Window，保留前缀参考区 + 最近滑窗）、`HiSparseSourceManager` |
-| 分配策略 | `SlidingWindowManager` | 窗口滑过后释放旧页并填 null；通过 `Params` 参数化 `sliding_window`、`extra_retained_tokens`、`bounded_replay`（前缀复用时只需重算有界尾部窗口即可恢复滑窗状态）；衍生子类含 `DFlashSlidingWindowManager` |
+| 分配策略 | `FullAttentionManager` | 保留全部可见历史 K/V，支持细粒度前缀查找；衍生子类含 `SinkFullAttentionManager`、`RSWAManager`（Reference Sliding Window，保留前缀参考区 + 最近滑窗）、`HiSparseHostManager` |
+| 分配策略 | `SlidingWindowManager` | 窗口滑过后释放旧页并填 null；通过 `Params` 参数化 `sliding_window`、`extra_retained_tokens`、`bounded_replay`（前缀复用时只需重算有界尾部窗口即可恢复滑窗状态）；衍生子类含 `_TailBackedSlidingWindowManager`、`SparseSlidingWindowManager`、`DFlashSlidingWindowManager` |
 | 分配策略 | `ChunkedLocalAttentionManager` | 仅保留当前 local chunk 与在途 token 所需页 |
 | 分配策略 | `MambaManager` | 管理递推状态块、投机块、独立 prefill checkpoint 与 partial-tail 缓存 |
 | 分配策略 | `CircularBufferManager` | 每请求只占 1 个固定环形块，关闭 prefix caching 与 slot mapping |
@@ -557,7 +557,7 @@ num_blocks = available_memory // bytes_per_block
 
 **怎么算出来：** 沿用 §5.5.2 的 3 组、每组 10 层、每层一页 256 KiB 的模型。每组一块为 $10\times256\ \mathrm{KiB}=2.5\ \mathrm{MiB}$，三组相同故 `bytes_per_block` $=2.5$ MiB。设可用显存 `available_memory` $=40\ \mathrm{GiB}=40\,960\ \mathrm{MiB}$，则 `num_blocks` $=40\,960\div2.5=16\,384$。单位检查：MiB $\div$ (MiB/block) = block。
 
-**核对：** `vllm/v1/core/kv_cache_planning.py` 中的 `_get_layer_block_stride`、`_get_kv_cache_bytes_per_block`、`_pool_bytes_per_block` 与 `get_kv_cache_configs`。
+**核对：** `vllm/v1/core/kv_cache_planning.py` 中的 `_get_layer_block_stride`、`_get_kv_cache_bytes_per_block`、`_pool_bytes_per_block` 与 `plan_kv_cache`。
 
 ```mermaid
 flowchart LR
@@ -681,7 +681,7 @@ sequenceDiagram
     EC->>W: set_kv_cache_layout(layout, cp_interleave)
     EC->>W: determine_available_memory()
     W-->>EC: available bytes per worker
-    EC->>P: get_kv_cache_configs(layer_configs, bytes, global_groups)
+    EC->>P: plan_kv_cache(layer_configs, bytes, global_groups)
     P->>P: 投影到各 worker / 扣 null block / auto-fit / 容量检查
     P->>P: 各 worker 算 num_blocks 并收敛到全局最小值
     EC->>W: initialize_from_config(kv_cache_configs)
@@ -696,7 +696,7 @@ sequenceDiagram
 2. `num_blocks` $=52\,224\div8=6528$ 个 block；
 3. 折成 token 容量为 $6528\times64=417\,792$ token，其中 block 0 是永久保留的 null block（§5.9），实际装请求数据的是 6527 块。
 
-`get_kv_cache_configs()` 在定稿 `num_blocks` 时还会同步保证几条关键不变式：
+`plan_kv_cache()` 返回 `(scheduler_kv_cache_config, worker_configs)`：Scheduler 看全局分组，各 worker 看自己 PP stage 投影后的分组。定稿 `num_blocks` 时它还会同步保证几条关键不变式：
 
 - **预留 null block**：在做容量检查（`_check_enough_kv_cache_memory`）和 `--max-model-len auto` 自动拟合（`_auto_fit_max_model_len`）前，先从可用内存中扣掉 1 个 block 的字节；
 - **单请求底线**：必须至少装得下 1 条长度为 `max_model_len` 的请求，否则明确报错并给出估算最大长度；
@@ -705,7 +705,7 @@ sequenceDiagram
 
 [源码] `vllm/v1/engine/core.py` - `EngineCore._initialize_kv_caches`
 
-[源码] `vllm/v1/core/kv_cache_planning.py` - `resolve_mamba_block_size`、`get_global_kv_cache_groups`、`get_kv_cache_configs`、`_check_enough_kv_cache_memory`
+[源码] `vllm/v1/core/kv_cache_planning.py` - `resolve_mamba_block_size`、`get_global_kv_cache_groups`、`plan_kv_cache`、`_check_enough_kv_cache_memory`
 
 [源码] `vllm/v1/attention/backends/utils.py` - `resolve_kv_cache_layout`、`_merge_supported_layouts`
 
@@ -746,7 +746,7 @@ $$
 **四步生命周期：**
 
 1. **解析开关**：确定是否启用 Extensible KV；不启用则退回 §5.6.1–5.6.3 的估算一次性分配；
-2. **预留上限**：`get_kv_cache_configs()` 算出的 `num_blocks` 此时只是**虚拟地址预留上限**，由 `ExtensibleKVCache` 预留地址；warmup 期间通过 `ensure_kv_cache_blocks()` 按需 commit 所需前缀；
+2. **预留上限**：`plan_kv_cache()` 算出的 `num_blocks` 此时只是**虚拟地址预留上限**，由 `ExtensibleKVCache` 预留地址；warmup 期间通过 `ensure_kv_cache_blocks()` 按需 commit 所需前缀；
 3. **warmup 后实测定稿**：各 rank 在 `compile_or_warm_up_model()` 末尾调用 `measure_kv_cache_blocks()` 并经 `_min_across_ranks` 取最小可提交块数，交回 EngineCore 调用 `finalize_extensible_kv_cache()` 收束 Scheduler 容量（必要时重拟合 `--max-model-len auto`）；
 4. **提交并重建视图**：EngineCore 调用 `model_executor.extend_kv_cache(num_blocks)`，各 Worker 在 `extend_kv_cache()` 中把最终块数 commit 到位并重建张量视图与 connector 注册。
 
@@ -973,17 +973,19 @@ available = free_blocks - reserved_blocks
 
 - **允许在检查前 `remove_skipped_blocks()`**：对 Sliding Window 等可回收类型，先释放已经确认滑出窗口的旧页可以避免无谓淘汰，这属于安全回收而非半完成新分配；
 - **两阶段附着**：进入分配后，`coordinator.allocate_new_computed_blocks()` 先对**所有 group** 的本地命中块执行 `touch`，再为所有 group 分配外部块，防止前一个 group 申请新块时把后一个 group 还没来得及 `touch` 的命中块给淘汰掉。
+- **未物化命中直接失败**：本步刚登记、尚未被 forward 写入的前缀块记在 `BlockPool._unmaterialized_block_ids`。若命中碰到这些块，`allocate_slots()` 立刻返回 `None`，避免同一步里读到尚未写好的 KV。下一步 `new_step_starts()` 会清空该集合。
+- **容量不够时先尝试回收钩子**：空闲块不足时，若配置了 `KVCacheManager.reclaim_blocks`（当前由 HiSparse 挂上 `try_preallocate_hot`），且本次没有尚未 `touch` 的命中块，就先按缺口回收；钩子失败或未配置才返回 `None`。
 
 ### 5.11.3 完整序列准入门与 watermark / reserved blocks
 
-chunked prefill 如果只检查当前第一小块能不能放得下，就可能接纳一条最终写不完的长请求。开启 `full_sequence_must_fit` 时，会按完整请求长度（结合 Sliding Window / Chunked Local 的 `max_admission_blocks` 回收上限）检查全局容纳能力。
+chunked prefill 如果只检查当前第一小块能不能放得下，就可能接纳一条最终写不完的长请求。开启 `full_sequence_must_fit` 时，会按完整请求长度加上 `num_decode_step_tokens` 检查全局容纳能力；滑窗 / 局部注意力组还会用 `max_admission_blocks` 给出回收后的准入上限，并由 `apply_admission_cap=True` 打开这道上限。异步 KV 加载也会强制打开这道门，即使 `scheduler_reserve_full_isl` 为假。
 
 此外要区分两个容易混淆的保护机制：
 
 | 机制 | 作用 | 生效条件 |
 |---|---|---|
 | `watermark` | 给新准入留出缓冲，降低反复抢占概率（默认 `0.0` 关闭） | 仅对 `WAITING` / `PREEMPTED` 请求且 `has_scheduled_reqs` 为真时生效（`Scheduler.schedule` 实际传入 `bool(self.running)`） |
-| `reserved_blocks` | 为其他已经在途的序列保底容量 | 例如异步 KV load 准入时避免挤占在途 prefill 所需块 |
+| `reserved_blocks` | 为其他已经在途的序列保底容量 | 异步 KV load 准入时扣除在途/停靠预留，以及本次命中后别人会回收的块 |
 
 [源码] `vllm/v1/core/kv_cache_manager.py` - `KVCacheManager.allocate_slots`
 
@@ -1082,7 +1084,7 @@ min(request.num_tokens - 1, request.prefix_cache_hit_limit, bound)
 
 ### 5.12.2 为什么全 prompt 命中仍重算最后 token
 
-哪怕整条 prompt 以前一字不差地算过，`get_computed_blocks()` 默认也会把最大命中长度压到 `request.num_tokens - 1`（调用方若配置了保存 routed experts 等信息的 `aux_output_connector`，还可经可选参数 `max_cache_hit_length` 进一步收紧上限）。
+哪怕整条 prompt 以前一字不差地算过，`get_computed_blocks()` 默认也会把最大命中长度压到 `request.num_tokens - 1`（调用方若配置了保存 routed experts 等信息的 `aux_output_connector`，还可经可选参数 `max_cache_hit_length` 进一步收紧上限）。它返回 `(blocks, num_new_computed_tokens, shared_prefix_boundary)`：第三项在稀疏保留组落后于 Full Attention 命中时给出要对齐钉住的前缀边界，否则为 0。
 
 原因很简单：**模型至少要对最后一个 prompt token 跑一次前向计算，才能产出下一个 token 的 logits 来采样**。而在常规完整块路径中，Full Attention 只命中整块，最多命中 $\lfloor(\texttt{num\_tokens}-1)/B_{\mathrm{blk}}\rfloor$ 个 block：
 
@@ -1335,7 +1337,7 @@ flowchart TD
 
 > **读图方法：** 从上向下追踪 Mamba 独立 prefill checkpoint 的决策链：先过滤非 prefill 步并标记跨过块尾的块内起点（防止后续把非块尾状态误登记为完整块），再经 `_select_prefill_checkpoint()` 选出合法对齐位置 `ckpt_pos`；只有 `ckpt_pos > 0` 才会申请不进 `req_to_blocks` 的 detached block，交由 Worker 在 forward 时单独导出该处状态。
 
-此外，HiSparse 的 host 层使用私有 `BlockPool`（`HiSparseSourceManager.bind_host_pool`），其 host CoW 走 `take_host_cow_copies()` 交由 connector 处理，不混入普通 GPU 池。
+此外，HiSparse 把 host / hot / device 三层拆成 `HiSparseHostManager`、`HiSparseHotManager`、`HiSparseDeviceManager`，由 `vllm/v1/hisparse/coordinator.py` 的 `HiSparseCoordinator` 接线。host 层使用私有 `BlockPool`（`HiSparseHostManager.bind_host_pool`），其 host CoW 走 `take_host_cow_copies()` 交由 connector 处理，不混入普通 GPU 池。集成 GPU（如 GB10、Thor）还可打开 `CacheConfig.kv_cache_host_pinned`，把 KV 放在 host-pinned 内存；它与 HiSparse、sleep mode 等路径互斥，启动时由 Worker 检查。
 
 [源码] `vllm/v1/kv_cache_interface.py` - `get_reusable_prefix_length`、`is_mamba_prefill_checkpoint_valid`
 
@@ -1343,7 +1345,7 @@ flowchart TD
 
 [源码] `vllm/v1/core/kv_cache_manager.py` - `KVCacheManager.get_state_checkpoint_tokens`、`take_mamba_prefill_checkpoints`
 
-[源码] `vllm/v1/core/single_type_kv_cache_manager.py` - `MambaManager.prepare_prefill_checkpoint`、`HiSparseSourceManager.bind_host_pool`
+[源码] `vllm/v1/core/single_type_kv_cache_manager.py` - `MambaManager.prepare_prefill_checkpoint`、`HiSparseHostManager.bind_host_pool`
 
 [测试] `tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py` - `test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue`、`test_hybrid_sliding_window_group_disables_partial_hash_hits`、`test_resolved_cache_hit_alignment_matches_coordinator`
 
@@ -1517,7 +1519,7 @@ flowchart TD
 
 建议在阅读第二遍时，带着下面几道题直接翻源码或推演设计：
 
-1. **从启动到显存**：从 `EngineCore._initialize_kv_caches()` 追到 `get_kv_cache_layer_configs()` $\to$ `get_global_kv_cache_groups()` $\to$ `determine_available_memory()` $\to$ `get_kv_cache_configs()` $\to$ `Worker.initialize_from_config()`，标出哪个阶段确定虚拟上限，哪个阶段真正 commit 显存（分别看常规路径和 Extensible KV 路径）。
+1. **从启动到显存**：从 `EngineCore._initialize_kv_caches()` 追到 `get_kv_cache_layer_configs()` $\to$ `get_global_kv_cache_groups()` $\to$ `determine_available_memory()` $\to$ `plan_kv_cache()` $\to$ `Worker.initialize_from_config()`，标出哪个阶段确定虚拟上限，哪个阶段真正 commit 显存（分别看常规路径和 Extensible KV 路径）。
 2. **证明 free 不删除 hash**：从 `KVCacheManager.free()` 追到 `BlockPool.free_blocks()`，确认 cached block 进入队尾时并没有调用 `_remove_cached_block_hashes()`，再找出真正触发它的两处调用点。
 3. **理解两轴解耦的好处**：对比 `AttentionSpec` + `SlidingWindowManager.Params` 与旧式的继承子类写法——如果要为 `MLAAttentionSpec` 新增一种 `SinkFullAttentionManager` 策略，两轴设计下需要新增或改动哪些类？
 4. **找准 `allocate_slots()` 的无副作用边界**：在 `vllm/v1/core/kv_cache_manager.py` 中逐行标出完整序列检查、过期块释放、本步预测、第一次 `touch` 和第一次 `get_new_blocks` 的位置，解释为什么过期块释放允许出现在失败返回之前。
@@ -1533,7 +1535,7 @@ flowchart TD
 
 - `vllm/v1/kv_cache_interface.py`：`KVCacheSpec`、`AttentionSpec`、`MLAAttentionSpec`、`HiddenStateCacheSpec`、`MambaSpec`、`ManagerConfig`、`KVCacheLayerConfig`、`KVCacheGroup`、`PrefixLookupGroup`、`KVCacheTensor`、`KVCacheConfig`、`get_reusable_prefix_length`、`is_mamba_prefill_checkpoint_valid`
 - `vllm/v1/kv_cache_layout.py`：`KVCacheLayout`
-- `vllm/config/cache.py`：`CacheConfig.DEFAULT_BLOCK_SIZE`、`enable_extensible_kv_cache`、`_apply_block_size_default`、`KVCacheDTypeHandler`
+- `vllm/config/cache.py`：`CacheConfig.DEFAULT_BLOCK_SIZE`、`enable_extensible_kv_cache`、`kv_cache_host_pinned`、`_apply_block_size_default`、`KVCacheDTypeHandler`
 - `vllm/config/vllm.py`：`_resolve_num_hash_lookahead_tokens`、`adjust_dcp_kv_cache_interleave_size`、`_resolve_extensible_kv_cache`
 - `vllm/platforms/interface.py`：`update_block_size_for_backend`、`_preferred_block_size_for_backends`、`get_kv_cache_config_builder_cls`
 
@@ -1542,7 +1544,7 @@ flowchart TD
 这一组文件负责把每层配置和可用显存转化为统一的 `num_blocks` 与设备张量：
 
 - `vllm/v1/engine/core.py`：`EngineCore._initialize_kv_caches`
-- `vllm/v1/core/kv_cache_planning.py`：`can_share_block_table`、`unify_kv_cache_spec_page_size`、`get_kv_cache_groups`、`get_global_kv_cache_groups`、`get_kv_cache_configs`、`_check_enough_kv_cache_memory`、`DefaultKVCacheConfigBuilder`、`finalize_extensible_kv_cache`
+- `vllm/v1/core/kv_cache_planning.py`：`can_share_block_table`、`unify_kv_cache_spec_page_size`、`get_kv_cache_groups`、`get_global_kv_cache_groups`、`plan_kv_cache`、`_check_enough_kv_cache_memory`、`DefaultKVCacheConfigBuilder`、`finalize_extensible_kv_cache`
 - `vllm/v1/core/kv_cache_config_builder.py`：`KVCacheConfigBuilder`、`get_kv_cache_config_builder`
 - `vllm/v1/worker/gpu_worker.py`：`Worker.init_device`、`Worker.determine_available_memory`、`Worker.initialize_from_config`、`Worker.compile_or_warm_up_model`
 - `vllm/v1/worker/extensible_kv_cache.py`：`ExtensibleKVCache`、`ensure_kv_cache_blocks`、`extend_kv_cache`
@@ -1553,9 +1555,9 @@ flowchart TD
 这一组文件实现调度期每个 step 的前缀查找、slot 分配、CoW 和释放淘汰：
 
 - `vllm/v1/core/kv_cache_utils.py`：`KVCacheBlock`、`FreeKVCacheBlockQueue`、`trim_null_head`、`get_request_block_hasher`、`generate_lookahead_block_hash_extra_keys`、`partial_hash_hits_enabled`、`resolve_cache_hit_alignment_tokens`、`get_max_concurrency_for_kv_cache_config`
-- `vllm/v1/core/kv_cache_manager.py`：`KVCacheBlocks`、`KVCacheManager`（`get_computed_blocks`、`allocate_slots`、`free`、`cache_blocks`、`get_state_checkpoint_tokens`、`take_mamba_prefill_checkpoints`）
+- `vllm/v1/core/kv_cache_manager.py`：`KVCacheBlocks`、`KVCacheManager`（`get_computed_blocks`、`allocate_slots`、`free`、`cache_blocks`、`num_recyclable_hit_blocks`、`reclaim_blocks`、`get_state_checkpoint_tokens`、`take_mamba_prefill_checkpoints`）
 - `vllm/v1/core/kv_cache_coordinator.py`：`KVCacheCoordinator`、`UnitaryKVCacheCoordinator`、`HybridKVCacheCoordinator`、`replay_boundaries`、`reset_prefix_cache`、`get_num_cacheable_tokens`
-- `vllm/v1/core/single_type_kv_cache_manager.py`：`SingleTypeKVCacheManager`、`FullAttentionManager`、`SlidingWindowManager`、`ChunkedLocalAttentionManager`、`MambaManager`、`CircularBufferManager`、`CrossAttentionManager`、`HiSparseSourceManager`
+- `vllm/v1/core/single_type_kv_cache_manager.py`：`SingleTypeKVCacheManager`、`FullAttentionManager`、`SlidingWindowManager`、`SparseSlidingWindowManager`、`ChunkedLocalAttentionManager`、`MambaManager`、`CircularBufferManager`、`CrossAttentionManager`、`HiSparseHostManager`、`HiSparseHotManager`、`HiSparseDeviceManager`
 - `vllm/v1/core/block_pool.py`：`BlockHashToBlockMap`、`BlockPool`（`cache_full_blocks`、`cache_partial_block`、`get_new_blocks`、`touch`、`free_blocks`、`evict_blocks`、`reset_prefix_cache`、`deprioritize_blocks`）
 - `vllm/v1/request.py`：`Request.get_prefix_cache_hit_limit`、`Request.get_max_cache_hit_length`
 

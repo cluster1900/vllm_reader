@@ -12,12 +12,12 @@
 ## 当前基线
 
 - 上游仓库：`vllm-project/vllm`
-- 最新对应发布参考：`v0.34.0`（2026-11-16）之后、`v0.35.0rc2` 之后的 `main` 最新提交
+- 最新 GitHub Release：`v0.35.0`（2026-12-08）。`v0.36.0` 是 2026-12-24 的 git tag，位于 `releases/v0.36.0`，与当前 `main` 已分叉，不能当作本基线的祖先。
 - 上游 Python 要求：`>=3.11,<3.15`
-- Commit：`04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交时间 2026-12-07 10:36:48 UTC；标题 “[Bugfix] Preserve attention sinks in FlashAttention DCP (#67206)”）
-- 基线钉扎日期：2026-12-07
+- Commit：`0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，提交日期 2026-12-25；标题 “[Docker][Snapshot] Upgrade bundled CRIU from 4.2.1 to 4.3.1 (#73534)”）
+- 基线钉扎日期：2026-12-25
 - 文档状态：第 01 至 10 章已有正文、图解、11 个教学程序和实验模板，均保持 `draft`
-- 最近基线升级：[阅读基线 006 / main 04493a58](meta/source-revisions.md)（2026-12-07 全书十章同步最新源码、修正过时与错误事实，并清理面向初学者的历史补丁注记与冗余考古内容；未运行真实 GPU/多机实验，章节仍为 `draft`）。
+- 最近基线升级：[阅读基线 007 / main 0219e1a3](meta/source-revisions.md)（2026-12-25 全书十章同步最新源码、修正过时与错误事实，并删除已删除符号与重复叙述；未运行真实 GPU/多机实验，章节仍为 `draft`）。
 - 历史复核归档：[2026-10-08 文档复核](meta/full-document-review-2026-10-08.md)、[2026-09-08 首次检查](meta/full-book-review-2026-09-08.md)与[再次复核](meta/final-source-review-2026-09-08.md)。
 
 正式章节必须绑定自己的源码 commit。上游更新后，不得假设旧结论仍然有效。

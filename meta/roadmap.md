@@ -65,3 +65,12 @@ Markdown/EPUB 全文一致性检查随本轮一起交付，章节保持 draft。
 `async_scheduling_depth`、CUDA Graph 平台默认策略、GPU 迭代计时等），并系统清理历次升级堆积的
 版本对比补丁框、变更核验表和已删除组件考古内容，提升刚上手读者的可读性。真实 GPU 运行验证仍待执行，
 各章保持 `draft`、`runtime_verified: false`。
+
+## 2026-12-25 最新 vLLM（`0219e1a3`）同步与过时内容清理
+
+将全书十章、源码映射、教学示例、实验模板、术语表与阅读页同步到 vLLM `main`
+`0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（2026-12-25）。本轮重点修正已删除或搬家的符号
+（`plan_kv_cache`、`_reject_add`、GPU/CPU top-k 路径、HiSparse 三层 manager、
+`_num_dirty_rows`、`gpu/cp_utils.py`），补上会影响读者心智模型的准入、采样、CUDA Graph
+统计与 PCP 边界，并删掉失效路径和测试名。不把单模型 bugfix 或 Docker 变更写进正文。
+真实 GPU 运行验证仍待执行，各章保持 `draft`、`runtime_verified: false`。

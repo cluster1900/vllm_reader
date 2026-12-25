@@ -3,14 +3,14 @@ title: "第01章 从 Transformer 到大模型推理"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "decoder-only 文本生成的最小知识闭环；不讲训练与反向传播"
 prerequisites:
   - Python 基础
@@ -43,7 +43,7 @@ prerequisites:
 
 先划定本章结论成立的源码版本与边界，超出范围的实现需要重新核对源码：
 
-- 源码仓库：`vllm-project/vllm`，绑定 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交日期 2026-12-07；2026-12-07 核对源码引用）。
+- 源码仓库：`vllm-project/vllm`，绑定 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，提交日期 2026-12-25；2026-12-25 核对源码引用）。
 - 阅读主线：decoder-only 文本生成、vLLM V1 Engine、Llama 类模型；教学模型采用单层单头建立直觉，真实模型的多层、GQA、量化、TP 与 backend 选择在对应小节及后续章节展开。
 - 复杂度公式只解释增长趋势，不代替具体 kernel benchmark。
 
@@ -773,16 +773,19 @@ D: 0.0152
 
 **核对：** 随书 `sample_logits()`（`examples/ch01_minimal_inference.py`）先按降序累加概率取 nucleus、再按 `top_k` 截断并归一化，是便于阅读的教学写法；vLLM 的真实过滤顺序与并列规则如下。
 
-在 vLLM 中，同一 batch 内每行请求各自持有 `top_k` 与 `top_p`（`SamplingStates.add_request` 将 `top_k <= 0` 或大于词表的值规范为 `vocab_size` 表示“未启用”，`top_p = 1.0` 表示“未启用”）。每步采样时，`SamplingStates.get_top_k_top_p`（`vllm/v1/worker/gpu/sample/states.py`）先检查整批是否有任意请求启用了 `top_k` 或 `top_p`，再交给 `apply_top_k_top_p`（`vllm/v1/sample/ops/topk_topp_sampler.py`）按平台分发：
+在 vLLM 中，同一 batch 内每行请求各自持有 `top_k` 与 `top_p`（`SamplingStates.add_request` 将 `top_k <= 0` 或大于词表的值规范为 `vocab_size` 表示“未启用”，`top_p = 1.0` 表示“未启用”）。每步采样时，`SamplingStates.get_top_k_top_p`（`vllm/v1/worker/gpu/sample/states.py`）先检查整批是否有任意请求启用了 `top_k` 或 `top_p`，再交给 `apply_top_k_top_p`（`vllm/v1/worker/gpu/sample/topk_topp_sampler.py`）按平台分发：
 
-- **GPU Triton 路径（`apply_top_k_top_p_triton`，`vllm/v1/sample/ops/topk_topp_triton.py`）：** 在支持的 CUDA / ROCm GPU 上直接完成 `top_k` 与 `top_p` 过滤：先**精确保留 `k` 个候选**（第 `k` 位并列时按最小 token 下标打破并列），再保留累计概率达到 `p` 的最短前缀，被排除的位置写成 $-\infty$。
-- **PyTorch 参考 / 回退路径（`apply_top_k_top_p_pytorch`）：** 在不支持 Triton 路径的平台或回退情形下使用（纯 top-k 时走 `apply_top_k_only`，部分 CPU 平台有对应优化算子）。它按分数排序后屏蔽“严格小于第 `k` 大分数”的项（`logits_sort < top_k_mask`），因此像 `[4,2,2]`、`top_k=2` 这类边界并列会全部保留。测试 `TestTritonTopkTopp._compare_results`（`tests/v1/sample/test_topk_topp_sampler.py`）明确允许参考路径在边界并列时多留同分项，而 Triton 路径保留恰好 `k` 项。
+- **GPU Triton 路径（`apply_top_k_top_p_triton`，`vllm/v1/worker/gpu/sample/topk_topp_triton.py`）：** 在支持的 CUDA / ROCm GPU 上直接完成 `top_k` 与 `top_p` 过滤：先**精确保留 `k` 个候选**（第 `k` 位并列时按最小 token 下标打破并列），再保留累计概率达到 `p` 的最短前缀，被排除的位置写成 $-\infty$。
+- **PyTorch 参考 / 回退路径（`apply_top_k_top_p_pytorch`）：** GPU 上若不走 Triton，就用这条排序实现。它按分数排序后屏蔽“严格小于第 `k` 大分数”的项（`logits_sort < top_k_mask`），因此像 `[4,2,2]`、`top_k=2` 这类边界并列会全部保留。测试 `TestTritonTopkTopp._compare_results`（`tests/v1/sample/test_topk_topp_sampler.py`）明确允许参考路径在边界并列时多留同分项，而 Triton 路径保留恰好 `k` 项。
+- **CPU 路径：** `apply_top_k_top_p` 发现当前平台是 CPU 时，改调 `vllm/v1/worker/cpu/topk_topp_sampler.py`；那里的纯 top-k 走 `apply_top_k_only`。不要把这个 CPU 符号套到 GPU 回退路径上。
 
 [源码] `vllm/v1/worker/gpu/sample/states.py` - `SamplingStates.add_request`、`SamplingStates.get_top_k_top_p`
 
-[源码] `vllm/v1/sample/ops/topk_topp_sampler.py` - `apply_top_k_top_p`、`apply_top_k_top_p_pytorch`、`apply_top_k_only`
+[源码] `vllm/v1/worker/gpu/sample/topk_topp_sampler.py` - `apply_top_k_top_p`、`apply_top_k_top_p_pytorch`
 
-[源码] `vllm/v1/sample/ops/topk_topp_triton.py` - `apply_top_k_top_p_triton`
+[源码] `vllm/v1/worker/gpu/sample/topk_topp_triton.py` - `apply_top_k_top_p_triton`
+
+[源码] `vllm/v1/worker/cpu/topk_topp_sampler.py` - `apply_top_k_top_p`、`apply_top_k_only`
 
 [测试] `tests/v1/sample/test_topk_topp_sampler.py` - `TestTritonTopkTopp`、`test_topk_impl_equivalence`
 
@@ -829,7 +832,7 @@ flowchart TD
 
 对照 `Sampler`（`vllm/v1/worker/gpu/sample/sampler.py`），这条流水线有四个初学者最值得记住的工程设计：
 
-1. **不可交换的顺序固定在 `Sampler.__init__` 中：** 内置处理器列表固定为 `LogitBiasState`（`logit_bias.py`，含 `logit_bias`、`allowed_token_ids` 与 `min_tokens` 对应的 stop token 屏蔽）→ `PenaltiesState`（`penalties.py`）→ `BadWordsState`（`bad_words.py`）→ 用户自定义的 `custom_logits_processors`。因为 bias 是加法而 repetition penalty 是乘法缩放，两者不能随意调换顺序。`ThinkingBudgetState`（思考预算掩码）放在自定义 processor 之后，防止强制结束思考的 token 被覆盖。
+1. **不可交换的顺序固定在 `Sampler` 中：** `logits_processors` 固定为 `LogitBiasState`（`logit_bias.py`，含 `logit_bias`、`allowed_token_ids` 与 `min_tokens` 对应的 stop token 屏蔽）→ `PenaltiesState`（`penalties.py`）→ `BadWordsState`（`bad_words.py`）→ 用户自定义的 `custom_logits_processors`。因为 bias 是加法而 repetition penalty 是乘法缩放，两者不能随意调换顺序。`ThinkingBudgetState`（思考预算掩码）**不在**这个列表里：`apply_sampling_params` 先跑完 processor 循环，再单独调用 `thinking_budget_state.apply`，防止强制结束思考的 token 被后面的缩放覆盖。若开启 trace replay，`Sampler.__call__` 还会在 `sample()` 之后用 `TraceReplayState` 覆盖已采样 token。
 2. **零开销快路径：** 在 `Sampler.apply_sampling_params` 中，如果本批没有任何请求需要修改 logits（`needs_logits_processing` 全为假），就直接返回原始 logits，不做 FP32 拷贝，也不启动这些处理 kernel。
 3. **不物化整张 softmax 概率表：** 默认的 `Sampler.sample` 会先传 `skip_top_k_top_p=True` 完成前面的处理，再把 top-k/top-p 延后到 `_sample_random`：当硬件支持 FlashInfer 或 XPU fused sampler，且本批满足条件（使用了 top-k/top-p、没有 greedy 请求、没有显式 per-request `seed`、且不需要返回处理后的 logprobs）时，直接调用 `flashinfer_sample` 或 `xpu_sample` 一步完成过滤与采样；否则执行 `apply_top_k_top_p` 后交给 `gumbel_sample`（通过 Gumbel-max 技巧直接对加噪 logits 做 argmax，同样无需构造完整概率表）。
 4. **自定义 processor 的状态边界：** 自定义处理器继承 `LogitsProcessor`（`vllm/v1/worker/gpu/sample/logits_processor/interface.py`），每次 `apply(logits, ctx)` 收到的 `LogitsContext` 按 logits 行组织（speculative decoding 下一个请求可能占多行）；持久状态按复用的 request slot 保存，因此 `add_request` 必须完整重置该槽位，避免串用上一个请求的状态。
@@ -1552,7 +1555,7 @@ flowchart TD
 | RoPE 修改 Query/Key | `vllm/model_executor/models/llama.py::LlamaAttention.forward`、`vllm/model_executor/layers/rotary_embedding/` | `tests/kernels/core/test_rotary_embedding.py` |
 | `SamplingParams` 校验与请求准入 | `vllm/sampling_params.py`、`vllm/v1/engine/input_processor.py` | `tests/test_sampling_params.py`、`tests/samplers/test_non_finite_params.py` |
 | GPU Sampler（Gumbel / penalty / bad words / bias） | `vllm/v1/worker/gpu/sample/sampler.py`、`gumbel.py`、`penalties.py`、`bad_words.py`、`logit_bias.py` | `tests/v1/worker/test_gpu_gumbel_sample.py`、`tests/v1/worker/test_gpu_bad_words.py`、`tests/v1/worker/test_gpu_logit_bias.py`、`tests/v1/sample/test_sampling_params_e2e.py` |
-| top-k/top-p 参考实现与 Triton kernel 等价 | `vllm/v1/sample/ops/topk_topp_sampler.py`、`vllm/v1/sample/ops/topk_topp_triton.py` | `tests/v1/sample/test_topk_topp_sampler.py` |
+| top-k/top-p 参考实现与 Triton kernel 等价 | `vllm/v1/worker/gpu/sample/topk_topp_sampler.py`、`vllm/v1/worker/gpu/sample/topk_topp_triton.py` | `tests/v1/sample/test_topk_topp_sampler.py` |
 | Attention backend 按条件选择 | `vllm/v1/attention/selector.py` | `tests/v1/attention/test_backend_per_kind.py`、`tests/v1/attention/test_cuda_backend_probe_errors.py` |
 
 测试不是设计文档，但它能揭示维护者认为必须保持的不变量。读完生产函数后，建议顺手翻一下对应的参数化测试和等价性测试。
@@ -1745,7 +1748,7 @@ KV Cache 只保存历史 token 在每层的 K/V。新 token 在第 0 层算出�
 - `vllm/sampling_params.py::SamplingParams`
 - `vllm/v1/engine/input_processor.py::InputProcessor`
 - `vllm/v1/kv_cache_interface.py`（`AttentionSpec`、`MLAAttentionSpec`）
-- `vllm/v1/sample/ops/topk_topp_sampler.py`、`vllm/v1/sample/ops/topk_topp_triton.py`
+- `vllm/v1/worker/gpu/sample/topk_topp_sampler.py`、`vllm/v1/worker/gpu/sample/topk_topp_triton.py`、`vllm/v1/worker/cpu/topk_topp_sampler.py`
 - `vllm/v1/worker/gpu/model_runner.py::GPUModelRunner`
 - `vllm/v1/worker/gpu/input_batch.py`（`_combine_sampled_and_draft_tokens_kernel`、`_get_num_sampled_and_rejected_kernel`）
 - `vllm/v1/worker/gpu/sample/sampler.py::Sampler`
@@ -1768,7 +1771,7 @@ KV Cache 只保存历史 token 在每层的 K/V。新 token 在第 0 层算出�
 - [x] 核心概念从 token 讲到自回归循环。
 - [x] Attention、RoPE、sampling、prefill/decode、KV Cache 均配有直觉、小例子、公式与图示。
 - [x] 提供可运行的最小模型、数值推导脚本和 6 个单元测试。
-- [x] 映射到固定 commit（`04493a58325153c58b373ef0546ddc87a6ef036a`）的 Llama、Attention、LogitsProcessor 和 GPU Sampler。
+- [x] 映射到固定 commit（`0219e1a3ead00322fb63023ee511f4b0e7c22d5a`）的 Llama、Attention、LogitsProcessor 和 GPU Sampler。
 - [x] 包含异常路径、设计取舍、自检题、答案和源码追踪题。
 - [ ] 在真实 NVIDIA GPU 上执行预训练模型与 vLLM runtime trace。
 

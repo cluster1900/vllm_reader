@@ -3,14 +3,14 @@ title: "第04章 Scheduler 与 Continuous Batching"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "V1 token 级调度、动态批处理、chunked prefill、KV 准入与抢占、异步与分布式调度扩展"
 prerequisites:
   - 第03章
@@ -32,7 +32,7 @@ prerequisites:
 4. 新请求立刻填补空出的 sequence slot 和 token budget；
 5. 长 prompt 可切成多个 chunk，与 decode 请求共享同一轮计算。
 
-本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交日期 2026-12-07）。文中区分三类表述：**源码事实**（当前 revision 源码或测试直接证明）、**设计含义**（由多处源码归纳的系统权衡）和**教学模型**（随书纯 Python 最小实现，只保留核心状态机）。
+本章绑定源码 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，提交日期 2026-12-25）。文中区分三类表述：**源码事实**（当前 revision 源码或测试直接证明）、**设计含义**（由多处源码归纳的系统权衡）和**教学模型**（随书纯 Python 最小实现，只保留核心状态机）。
 
 ## 阅读目标
 
@@ -583,9 +583,9 @@ step=03 work=[A:d1, B:d1, C:d1] # 三请求同时 decode, 占满 max_num_seqs=3
 
 预算裁剪算出理想 token 数后，必须经 `KVCacheManager.allocate_slots()` 拿到物理 block 才能入批；失败时 running 走抢占重试、waiting 直接 `break`。Waiting 准入还附带三道显存安全护栏：
 
-1. **`scheduler_reserve_full_isl`（默认 `True`）**：传 `full_sequence_must_fit`，准入前检查完整输入序列（ISL）能否放进空闲 KV，避免靠很小的首 chunk 过度放行、随后一起长大触发连环抢占（它只做容量检查，不是一次性全部分配）。
+1. **完整序列必须装得下**：`full_sequence_must_fit` 在 `scheduler_reserve_full_isl`（默认 `True`）**或**本请求走异步 KV 加载时为真。准入前检查完整输入序列（ISL，并加上 `num_decode_step_tokens`）能否放进空闲 KV，避免靠很小的首 chunk 过度放行、随后一起长大触发连环抢占。它只做容量检查，不是一次性全部分配。
 2. **`watermark`（默认 `0.0`）**：为 waiting/preempted 准入保留空闲 block 余量。注意传入条件是 `has_scheduled_reqs=bool(self.running)`——只要 `self.running` 非空（哪怕本轮都没分到 token）watermark 就生效；仅 `self.running` 为空时免检，避免死锁。
-3. **`reserved_blocks`（异步 KV 加载专属）**：发起异步加载时扣除所有在途 prefill 尚需的预留块与 spec 步块（`_inflight_prefill_reserved_blocks() + _spec_decode_step_blocks`），防止停靠中的异步加载抢光在途 prefill 赖以完成的 block。
+3. **`reserved_blocks`（异步 KV 加载专属）**：发起异步加载时扣除在途 prefill 与已停靠加载尚需的预留块（`_inflight_prefill_reserved_blocks()`，内部含 `_parked_reserved_blocks`），再加上本次命中、但其他请求随后会回收的块数 `num_recyclable_hit_blocks`。这样停靠中的异步加载不会抢光在途 prefill 赖以完成的 block。若本次命中确实抬高了别人的剩余需求，Scheduler 还会刷新所有 parked 请求的预留。
 
 [源码] `vllm/v1/core/sched/scheduler.py` - `Scheduler.schedule`、`_inflight_prefill_reserved_blocks`
 
@@ -651,7 +651,11 @@ $$
 
 **怎么算出来：** 本地与外部两段不重叠直接相加（源码断言不超过 $N_{\mathrm{tokens}}$），再用总长减去它就是 4.5 差额模型在无 draft/placeholder 时的特例。算例：$B_{\mathrm{blk}}=16$、$N_{\mathrm{tokens}}=100$，本地命中 4 整块得 $64$，外部命中 $16$，则 $N_{\mathrm{computed}}=64+16=80$ token，剩余 $N_{\mathrm{new}}=100-80=20$ token；若为 prompt 100、已输出 30 的被抢占请求且无命中，则 $N_{\mathrm{new}}=130-0=130$ token。
 
-**核对：** `vllm/v1/core/sched/scheduler.py` - `Scheduler.schedule`、`_get_local_prefix_cache_hit`；`vllm/v1/request.py` - `Request.get_max_cache_hit_length`。
+混合模型里，Full Attention 可能已经命中更长前缀，而 Mamba / 滑窗组还没跟上。`get_computed_blocks()` 因此返回三元组：命中块、命中 token 数，以及 `shared_prefix_boundary`。Scheduler 把它记到 `Request.shared_prefix_boundary`，用来钉住这个交界，避免稀疏保留策略把跨请求还能复用的前缀丢掉。这个边界**不计入**上面的 $N_{\mathrm{computed}}$。
+
+若本步刚登记的前缀块还没被 forward 写进 KV（`has_unmaterialized_hit`），`allocate_slots()` 会直接返回 `None`，等下一步 `BlockPool.new_step_starts()` 清掉未物化集合后再准入。
+
+**核对：** `vllm/v1/core/sched/scheduler.py` - `Scheduler.schedule`、`_get_local_prefix_cache_hit`；`vllm/v1/core/kv_cache_manager.py` - `KVCacheManager.get_computed_blocks`、`allocate_slots`；`vllm/v1/request.py` - `Request.get_max_cache_hit_length`、`Request.shared_prefix_boundary`。
 
 外部命中按传输方式分两条路：**同步加载**直接标 `has_sync_kv_loads=True` 并进入本轮前向；**异步加载**（`load_kv_async=True`）则只分配 block、`num_new_tokens=0` 不跑前向，并把请求转入 `WAITING_FOR_REMOTE_KVS` 放进 `kv_holding_waiting`，待传输完成再恢复。工程边界要点（哈希与存储见第 05 章）：
 
@@ -725,7 +729,7 @@ $$
 
 **其中：** $N_{\mathrm{computed}}-N_{\mathrm{placeholders}}$ 是扣除未确认异步占位后的安全进度，其余同上，单位均为 token。
 
-**怎么算出来：** item 占到 $\mathrm{pos}_{\mathrm{mm}}+N_{\mathrm{mm}}-1$。例：$\mathrm{pos}_{\mathrm{mm}}=4, N_{\mathrm{mm}}=10$（末尾 14），$N_{\mathrm{computed}}=16, N_{\mathrm{placeholders}}=3$ 时 $16-3=13<14$ 不释放；$N_{\mathrm{placeholders}}=1$ 时 $16-1=15\ge 14$ 立即释放。`_free_encoder_inputs()` 在**两处**调用：`_update_after_schedule()` 中立即释放已安全覆盖的条目（Worker 按 step 顺序执行），以及 `update_from_output()` 结算路径中。**源码事实与注释差异：** `update_from_output()` 内 `# Frees inputs held back by pending output placeholders.` 注释表明其设计意图是在解除占位后释放条目，但当前 revision（`vllm/v1/core/sched/scheduler.py`）的实际执行顺序是先调用 `self._free_encoder_inputs(request)`（第 2698 行），**之后**才调用 `_update_request_with_output()`（第 2714 行）扣减 `num_output_placeholders`（第 3211 行；此前仅对 `num_computed_tokens` 与 `num_output_placeholders` 等量扣除 `num_rejected`，二者之差不变）。因此因本次 placeholder 扣减才跨过阈值的条目，实际上要等到下一轮 `_update_after_schedule()`、后续 `update_from_output()` 或请求结束释放时才被回收。
+**怎么算出来：** item 占到 $\mathrm{pos}_{\mathrm{mm}}+N_{\mathrm{mm}}-1$。例：$\mathrm{pos}_{\mathrm{mm}}=4, N_{\mathrm{mm}}=10$（末尾 14），$N_{\mathrm{computed}}=16, N_{\mathrm{placeholders}}=3$ 时 $16-3=13<14$ 不释放；$N_{\mathrm{placeholders}}=1$ 时 $16-1=15\ge 14$ 立即释放。`_free_encoder_inputs()` 在**两处**调用：`_update_after_schedule()` 中立即释放已安全覆盖的条目（Worker 按 step 顺序执行），以及 `update_from_output()` 结算路径中。**源码事实与注释差异：** `update_from_output()` 内注释写的是在解除占位后释放条目，但当前 revision 的实际顺序仍是先 `_free_encoder_inputs(request)`，再 `_update_request_with_output()` 扣减 `num_output_placeholders`。因此因本次 placeholder 扣减才跨过阈值的条目，要等到下一轮 `_update_after_schedule()`、后续 `update_from_output()` 或请求结束时才回收。
 
 **核对：** `vllm/v1/core/sched/scheduler.py` - `_try_schedule_encoder_inputs`、`_update_after_schedule`、`update_from_output`、`_update_request_with_output`、`_free_encoder_inputs`；`tests/v1/core/test_scheduler.py` - `test_drafter_lookahead_encoder_cache_cap_makes_progress`、`test_free_encoder_inputs_respects_unconfirmed_placeholders`、`test_ec_connector_waits_for_embeddings_in_prefix_replay`。
 
@@ -1251,4 +1255,4 @@ Waiting 上 FCFS 用 `deque` 先进先出（被抢占插队首），Priority 用
 - [ ] 在真实 NVIDIA GPU 上采集 continuous batch、KV usage 和 preemption trace。
 - [ ] 在真实在线服务上比较 TTFT、TPOT 与 throughput。
 
-本章正文已完整更新至基线 `04493a58325153c58b373ef0546ddc87a6ef036a`（`content_complete=true`）。当前环境未执行真实 GPU 动态验证，因此保持 `runtime_verified=false`、`status: draft`。
+本章正文已完整更新至基线 `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（`content_complete=true`）。当前环境未执行真实 GPU 动态验证，因此保持 `runtime_verified=false`、`status: draft`。

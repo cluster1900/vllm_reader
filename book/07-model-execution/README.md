@@ -3,14 +3,14 @@ title: "第07章 Executor、Worker 与 Model Runner"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "SchedulerOutput 到 Worker 广播、GPU 输入准备、模型 forward、sampling、异步输出与 ModelRunnerOutput 的完整执行栈"
 prerequisites:
   - 第03章
@@ -45,7 +45,7 @@ flowchart TD
 > **读图方法：** 先从上向下把方框看成对象或阶段，把箭头看成控制权与数据的交接。第一遍顺着主干走完一个 step，建立五层分工的全景；第二遍再逐节对照每条箭头背后的进程、设备与状态边界。
 
 这一段调用链看起来只是“跑模型”，实际上同时跨越五类边界：编排、进程、设备、并行和状态。
-本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交日期 2026-12-07，静态核对源码与测试），继续使用以下标签：
+本章绑定源码 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，提交日期 2026-12-25，静态核对源码与测试），继续使用以下标签：
 
 - **源码事实**：当前 revision 可直接定位的行为。
 - **设计意图**：源码注释或同 revision 设计文档表达的目标。
@@ -1021,16 +1021,16 @@ sequenceDiagram
 
 `GPUModelRunner.sample_tokens()` 是单步执行的收尾核心，按是否为 PP 最后一个 rank 分成两条路：
 
-- **非末 PP rank：** 若启用了 PCP（Prefill Context Parallelism，预填充上下文并行，详见第 09 章），先切回 `pcp_manager.global_batch` 按全局请求顺序记账；接着调用 `pp_handler.receive(input_batch, recv_drafts=num_spec_tokens > 0)` 登记侧流接收，乐观推进本地 `num_computed_tokens`，收集 KV/EC（Encoder Cache，多模态编码器缓存）connector 输出并返回 connector-only 输出。
-- **末 PP rank（单卡与纯 TP 均走此路）：** 依次完成目标 token 采样、可选 PP 广播、prompt logprobs 计算、创建 `AsyncOutput` 启动异步 D2H 拷贝、收集本步 KV 传输结果、后处理更新持久请求状态（`postprocess_sampled`），以及可选的投机解码 draft 生成与广播。
+- **非末 PP rank：** 若启用了 PCP（Prefill Context Parallelism，预填充上下文并行，详见第 09 章），先切回 `pcp_manager.global_batch`。这不是让非末 rank 自己采样，而是让 `pp_handler.receive` 按全局请求顺序记账；随后登记侧流接收，乐观推进本地 `num_computed_tokens`，收集 KV/EC（Encoder Cache，多模态编码器缓存）connector 输出并返回 connector-only 输出。
+- **末 PP rank（单卡与纯 TP 均走此路）：** 若启用 PCP，先 `restore_for_sampling()` 把 hidden states 收齐，并拿回带采样元数据的全局 `InputBatch`（局部 PCP batch 不再携带 `logits_indices`）。然后依次完成目标 token 采样、可选 PP 广播、prompt logprobs 计算、创建 `AsyncOutput` 启动异步 D2H 拷贝、收集本步 KV 传输结果、后处理更新持久请求状态（`postprocess_sampled`），以及可选的投机解码 draft 生成与广播。
 
 ```mermaid
 flowchart TD
     TAKE["take and clear ExecuteModelState"] --> LAST{"last PP rank?"}
-    LAST -->|no| RECV["pp_handler.receive"]
+    LAST -->|no| RECV["PCP 时切回 global_batch，再 pp_handler.receive"]
     RECV --> LOCAL["update local num_computed_tokens"]
     LOCAL --> CONN["connector-only output"]
-    LAST -->|yes| SAMPLE["sample target tokens"]
+    LAST -->|yes| SAMPLE["PCP 时 restore_for_sampling，再 sample target tokens"]
     SAMPLE --> BC["pp_handler.broadcast (if PP)"]
     BC --> LP["prompt logprobs"]
     LP --> ASYNC["create AsyncOutput (start async D2H)"]
@@ -1043,13 +1043,18 @@ flowchart TD
 
 > **读图方法：** 第一遍只追右侧 `last PP rank` 主路径：重点留意 `SAMPLE → BC → LP` 的顺序执行，以及 `ASYNC` 排在 `POST` 和 `DRAFT` 之前（让采样结果的 D2H 拷贝与后面的状态更新、草稿生成并发重叠）；同时当有 speculator 时，KV 传输结果在 drafter 之前收集，保存收尾（`finalize_step`）推迟到 drafter 写完 KV 之后。
 
-这里还有三个容易忽略的协作细节：
+这里还有几个容易忽略的协作细节：
 
 1. **无可用 draft 时整步跳过：** Scheduler 通过 `_drafts_unused` 检查每个被调度请求（如非末尾 prefill chunk 或本步必然触达 `max_tokens`）；若整批请求都用不上 draft，则在 `SchedulerOutput` 中置 `skip_drafts=True`。Runner 在 `execute_model` 中汇总该标志（多 DP 时需所有 DP rank 均跳过才生效），为真时把 `num_spec_tokens_to_schedule` 记为 `0`，跳过本步 draft 提案，同时关闭 PP 的 `broadcast_drafts` 与 `recv_drafts`。
 2. **辅助输出交接：** 路由专家等辅助输出不再硬编码进 `ExecuteModelState`，而是由 `aux_output_connector` 在 `execute_model` 开头 `begin_step()`、在 `sample_tokens` 中 `prepare_output()` 产出 `pending_aux_output` 交给 `AsyncOutput`，等拷贝 event 完成后再组装进 `ModelRunnerOutput`。
 3. **Drafter KV 写入同步：** 因为 `AsyncOutput` 的 D2H 拷贝排在 drafter 运行之前，如果 KV connector 声明 `requires_step_completion` 且存在 speculator，末尾会调用 `async_output.wait_for_stream(self.main_stream)` 确保输出交付前 drafter 的 KV 写入已完成。
+4. **草稿可以提前停：** 自回归 drafter 可打开 `draft_early_exit`。drafter 在 GPU 上决定本步实际写出多少 draft；验证前 `_get_num_drafted_and_verified` 再用 `clamp_num_drafted` 把计数截到这份实际长度，后面没写的槽位不当作已提出的草稿。自适应验证（`AdaptiveVerificationManager`）则在 `gather_batch_req_state` 用 `get_num_tokens` 决定本步 token 数；非 PCP 路径上，`execute_model` 还会在 CUDA Graph dispatch 前调用 `refill_draft_budget`。PCP 开启时跳过这次 refill，改由 `pcp_manager.get_num_tokens_for_dispatch` 给出 dispatch 宽度。
 
-[源码] `vllm/v1/worker/gpu/model_runner.py` - `GPUModelRunner.sample_tokens`
+[源码] `vllm/v1/worker/gpu/model_runner.py` - `GPUModelRunner.sample_tokens`、`GPUModelRunner._get_num_drafted_and_verified`、`GPUModelRunner.gather_batch_req_state`
+
+[源码] `vllm/v1/worker/gpu/spec_decode/draft_early_exit.py` - `DraftEarlyExit.clamp_num_drafted`
+
+[源码] `vllm/v1/worker/gpu/pcp_manager.py` - `PCPManager.restore_for_sampling`、`PCPManager.global_batch`、`PCPManager.get_num_tokens_for_dispatch`
 
 [源码] `vllm/v1/worker/gpu/async_utils.py` - `AsyncOutput`、`AsyncOutput.get_output`、`AsyncOutput.wait_for_stream`
 
@@ -1149,7 +1154,7 @@ flowchart TD
 
 ### 7.22.1 投机解码扩展案例：XPress 与 FLy
 
-> **本节先看：** 投机解码由“提出候选（proposer）”和“对照验证（rejection sampler）”两层组成。XPress 属于前者（怎样并行生成候选），FLy 属于后者（怎样决定何时截断拒绝）；新手第一遍阅读可先略过本小节，第二遍再当作 Runner 扩展点案例细读。
+> **本节先看：** 投机解码由“提出候选（proposer）”和“对照验证（rejection sampler）”两层组成。XPress 属于前者（怎样并行生成候选），FLy 属于后者（怎样决定何时截断拒绝）；新手第一遍阅读可先略过本小节，第二遍再当作 Runner 扩展点案例细读。草稿提前停止与自适应验证的主路径见 7.20。
 
 #### XPress：固定步数 Jacobi 并行草稿
 
@@ -1437,7 +1442,7 @@ flowchart TD
 - `vllm/v1/worker/gpu/async_utils.py`：`AsyncOutput`。
 - `vllm/v1/outputs.py`、`vllm/sequence.py`：`ModelRunnerOutput`、`AsyncModelRunnerOutput`、`SamplingMaskLists`、`IntermediateTensors`。
 - `vllm/config/vllm.py`、`vllm/platforms/interface.py`：`_validate_model_runner`、`_get_model_runner_unsupported_features`、`Platform.validate_environ`。
-- `vllm/v1/worker/gpu/spec_decode/__init__.py`、`vllm/v1/worker/gpu/spec_decode/speculator_config.py`、`vllm/v1/worker/gpu/spec_decode/utils.py`：投机解码插件化构造与 `DraftTokensHandler`。
+- `vllm/v1/worker/gpu/spec_decode/__init__.py`、`vllm/v1/worker/gpu/spec_decode/speculator_config.py`、`vllm/v1/worker/gpu/spec_decode/utils.py`、`vllm/v1/worker/gpu/spec_decode/draft_early_exit.py`：投机解码插件化构造、`DraftTokensHandler` 与 `DraftEarlyExit`。
 - `vllm/v1/worker/gpu/spec_decode/fly.py`、`vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py`、`vllm/v1/worker/gpu/spec_decode/xpress/speculator.py`、`vllm/v1/worker/gpu/spec_decode/xpress/config.py`、`vllm/config/speculative.py`：XPress 与 FLy。
 - `docs/design/model_runner_v2.md`、`docs/features/speculative_decoding/fly.md`：Runner 与 FLy 官方设计文档。
 

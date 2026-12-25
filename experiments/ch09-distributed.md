@@ -1,7 +1,7 @@
 # 第09章分布式实验记录
 
 > 本文件是面向真实 NVIDIA GPU、NCCL、Ray 或多机环境的待执行实验模板（绑定 vLLM
-> commit `04493a58325153c58b373ef0546ddc87a6ef036a`）。当前机器仅通过了无 GPU 的
+> commit `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`）。当前机器仅通过了无 GPU 的
 > `examples/ch09_parallel_topology.py` 拓扑教学测试；不要用教学模拟器结果替代真实
 > 运行记录，空白表格不代表零值或已通过，未执行项请填写“未执行”及原因。
 
@@ -20,7 +20,7 @@
 |---|---|
 | 日期 | |
 | Reader commit / dirty diff | |
-| vLLM commit | `04493a58325153c58b373ef0546ddc87a6ef036a` |
+| vLLM commit | `0219e1a3ead00322fb63023ee511f4b0e7c22d5a` |
 | 模型与 revision | |
 | tokenizer revision | |
 | 节点数 / 每节点 GPU | |
