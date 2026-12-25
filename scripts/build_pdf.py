@@ -357,7 +357,7 @@ def write_print_html(stage: Path, print_html_path: Path) -> dict:
     metadata_text = (ROOT / "epub" / "metadata.yaml").read_text(encoding="utf-8")
     date_line = next(
         (line.split(":", 1)[1].strip().strip('"') for line in metadata_text.splitlines() if line.startswith("date:")),
-        "2026-12-07",
+        "2026-12-25",
     )
 
     html = f"""<!doctype html>

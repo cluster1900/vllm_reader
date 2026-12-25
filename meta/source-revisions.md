@@ -140,3 +140,24 @@
   - Ch10：更新 `vllm bench serve` warmup/ready-check 独立 `cache_salt` 前缀缓存隔离、新增非阻塞 GPU 迭代计时（`vllm/v1/worker/iteration_timing.py`）与工作负载快照（`vllm/v1/metrics/iteration_workload.py`）、补全 profiler rank 后缀中的 `PCP` 坐标并合并分散的 Prometheus 指标表。
 - 初学者可读性精简：全书删除所有“已在本书基线中、未在正文展开的变化”补丁框、第 07/08 章 `v0.32.0 → v0.33.0 变更核验表`、已删除 MRV1 / `RayDistributedExecutor` / Cascade Attention 等历史考古段落及海量内联 PR/短 SHA 噪音，统一以当前基线的清晰教学叙事呈现。
 - 验证范围：十章源码映射、静态引用、数学/符号测试、CPU 教学程序与单元测试、多轮独立复核均已执行；真实 NVIDIA GPU / NCCL / 多机实验仍未运行，十章继续保持 `draft` / `runtime_verified: false`。
+
+## 阅读基线 007：vLLM main `0219e1a3`（2026-12-25 全书同步与过时内容清理）
+
+- Repository: `vllm-project/vllm`
+- Branch: `main`（detached HEAD 检出）
+- Commit: `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（2026-12-25 03:01:13 UTC；标题 `[Docker][Snapshot] Upgrade bundled CRIU from 4.2.1 to 4.3.1 (#73534)`）
+- Previous baseline: `04493a58325153c58b373ef0546ddc87a6ef036a`（2026-12-07；GitHub compare 显示其后 `main` 前进 1463 个提交）
+- Dirty: `false`
+- Python 要求：仍为 `>=3.11,<3.15`
+- 发布对照：最新 GitHub Release 为 `v0.35.0`（2026-12-08）。git tag `v0.36.0`（`770a0d5e`，2026-12-24）位于 `releases/v0.36.0`，与当前 `main` 分叉（compare：`main` 相对该 tag ahead 830 / behind 18），因此正文不把 `v0.36.0` 写成当前基线祖先。
+- 本轮主要上游事实更新：
+  - Ch01：top-k/top-p 实现迁到 `vllm/v1/worker/gpu/sample/`，CPU 回退单独落在 `vllm/v1/worker/cpu/topk_topp_sampler.py`；`ThinkingBudgetState` 在 processor 循环之后执行，trace replay 可覆盖已采样 token。
+  - Ch02：chat 入口补上 `OpenAIServingChat.render_chat_request`。
+  - Ch03：KV 规划入口改为 `plan_kv_cache`；暂停与 shutdown 共用 `_reject_add`；busy loop 增加 `FT_PAUSE`。
+  - Ch04/Ch05：完整序列准入在异步 KV 加载时强制打开，并计入 `num_decode_step_tokens`；`get_computed_blocks` 返回 `shared_prefix_boundary`；未物化命中、可回收命中块、parked 预留与 `reclaim_blocks` 进入准入账本；HiSparse 拆成 host/hot/device 三层 manager；新增 `kv_cache_host_pinned`。
+  - Ch06：删除已移除的 `clear_input_block_tables`，脏行清零改由 `_num_dirty_rows` 内联完成；补充 KV-sharing fast prefill。
+  - Ch07：PCP 采样前 `restore_for_sampling`；补充 draft early exit 与自适应验证的 token 宽度。
+  - Ch08/Ch10：非 dummy step 都会生成 CUDA Graph 统计；Prometheus 增加 `vllm:cudagraph_step_tokens` / `vllm:cudagraph_padding_tokens`；区分 `engine_idle` 与 `engine_is_idle`。
+  - Ch09：删除已迁走的 `vllm/v1/worker/cp_utils.py`；PCP 多模态白名单与按层 `supports_sparse_pcp_cudagraph` 取代旧模型名判断。
+- 清理：删除已删除 API、过时路径和失效测试名；不把 Docker/CRIU、单模型 bugfix 写进正文。
+- 验证范围：静态源码核对、`check_book.py`、`enrich_pedagogy.py --check`、单元测试、CPU 教学程序，以及 EPUB / HTML / PDF / 公式预览构建；真实 NVIDIA GPU / NCCL / 多机实验仍未运行，十章继续保持 `draft` / `runtime_verified: false`。

@@ -98,7 +98,7 @@ class BuildHtmlPdfTests(unittest.TestCase):
             (stage / "chapters" / "01-01-demo.json").write_text(json.dumps(doc2), encoding="utf-8")
             manifest = {
                 "reader_commit": "a" * 40,
-                "source_commit": "04493a58325153c58b373ef0546ddc87a6ef036a",
+                "source_commit": "0219e1a3ead00322fb63023ee511f4b0e7c22d5a",
                 "parts": [
                     {
                         "index": 0,
@@ -144,7 +144,7 @@ class BuildHtmlPdfTests(unittest.TestCase):
             print_text = print_html.read_text(encoding="utf-8")
             self.assertIn("cover-page", print_text)
             self.assertIn("toc-page", print_text)
-            self.assertIn("04493a58", print_text)
+            self.assertIn("0219e1a3", print_text)
 
 
 if __name__ == "__main__":

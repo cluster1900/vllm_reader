@@ -3,14 +3,14 @@ title: "第08章 异步执行、torch.compile 与 CUDA Graph"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "V1 Engine 的异步调度与 batch queue、vLLM compile、piecewise/full CUDA Graph、GPUModelRunner `CudaGraphManager` 的 dispatch、capture、replay 和 fallback"
 prerequisites:
   - 第04章
@@ -51,7 +51,7 @@ flowchart LR
 
 **核心结论：** 异步调度、`torch.compile` 和 CUDA Graph 可以协同，但互不替代。判断性能变化时，不能只看总吞吐数字，必须拆开确认每一层是否生效。
 
-本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交日期 2026-12-07），文中沿用以下标签区分结论强度：
+本章绑定源码 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，提交日期 2026-12-25），文中沿用以下标签区分结论强度：
 
 - **源码事实**：当前 revision 下可直接定位到的代码行为。
 - **设计意图**：源码注释或同 revision 设计文档给出的目标。
@@ -1003,7 +1003,7 @@ $$
 
 **怎么算出来：** 一次相减。例如批有 $T=5$ 个 token，命中 $N_{\mathrm{graph}}=8$ 的图，则 $N_{\mathrm{pad}}=8-5=3$，多算的空行占图宽度的 $3/8=37.5\%$。单位检查：token 减 token 仍是 token。
 
-**核对：** `make_cudagraph_stats` 将 `num_paddings` 记为 `batch_desc.num_tokens - num_tokens`，在开启 `observability_config.cudagraph_metrics` 时由 `GPUModelRunner.execute_model` 调用。
+**核对：** `make_cudagraph_stats` 将 `num_paddings` 记为 `batch_desc.num_tokens - num_tokens`。`GPUModelRunner.execute_model` 在**非 dummy** step 都会生成这份统计，并不等待 `observability_config.cudagraph_metrics`。该开关只控制每个日志间隔是否打印 CUDA Graph 覆盖摘要；只要 stats logging 开启，Prometheus 仍会导出 `vllm:cudagraph_step_tokens` 与 `vllm:cudagraph_padding_tokens`。
 
 ### 8.14.2 compatibility 不是简单相等
 
@@ -1579,7 +1579,7 @@ flowchart TD
 
 ### 8.18.2 graph hit 统计必须与 padding 一起看
 
-`CUDAGraphStat` 同时记录未 padding token 数、padding 后 token 数、padding 行数和运行时模式。判断收益时必须把**graph 命中率、padding 比例、GPU kernel 时间与 CPU 提交时间**四项放在一起看：如果 FULL 命中率高达 99%，但平均 padding 比例超过 40%，实际端到端表现未必优于适度放宽或回退。
+`CUDAGraphStat` 同时记录未 padding token 数、padding 后 token 数、padding 行数、运行时模式，以及 `is_decode`（属性 `batch` 为 `"decode"` 或 `"prefill"`）。`CUDAGraphLogging` 按 `(runtime_mode, batch)` 汇总每个日志间隔。判断收益时必须把**graph 命中率、padding 比例、GPU kernel 时间与 CPU 提交时间**四项放在一起看：如果 FULL 命中率高达 99%，但平均 padding 比例超过 40%，实际端到端表现未必优于适度放宽或回退。
 
 [源码] `vllm/compilation/cuda_graph.py` - `CUDAGraphStat`、`CUDAGraphLogging`
 
@@ -1728,7 +1728,7 @@ A3: compile VLLM_COMPILE, cudagraph FULL_AND_PIECEWISE
 
 ## 8.25 源码索引
 
-下面按主题汇总本章核验过的源码与测试入口（全部对应 revision `04493a58325153c58b373ef0546ddc87a6ef036a`）。复核时优先按“文件路径 + 符号名”定位，避免依赖易漂移的行号。
+下面按主题汇总本章核验过的源码与测试入口（全部对应 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`）。复核时优先按“文件路径 + 符号名”定位，避免依赖易漂移的行号。
 
 ### 配置与模式
 

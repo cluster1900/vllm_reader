@@ -3,14 +3,14 @@ title: "第03章 Engine 与 EngineCore"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "V1 Engine 前后端边界、EngineCore 生命周期、主循环、批队列与 IPC"
 prerequisites:
   - 第02章
@@ -34,8 +34,8 @@ LLMEngine / AsyncLLM
 这一层不做 Transformer 数学，也不把 token 拼成最终文本；它负责配置汇合、前后端隔离、
 主循环推进、取消竞态、多 batch 在途以及故障与退出传播。
 
-本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交日期
-2026-12-07）。文中区分：
+本章绑定源码 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，提交日期
+2026-12-25）。文中区分：
 
 - **源码事实**：可在固定 revision 的实现或测试中直接定位。
 - **设计含义**：由多处源码事实推导出的工程解释。
@@ -554,7 +554,7 @@ flowchart TD
 
 1. **一、收集与解析（未碰显存）**：从各 worker 收集每层 KV 规格（`get_kv_cache_layer_configs()`），合并全局分组（`get_global_kv_cache_groups()`）并确定、下发物理 layout（`set_kv_cache_layout()`）。
 2. **二、测量**：调用 `determine_available_memory()` 实测模型前向峰值之后剩余的可用显存（attention-free 模型记 0）。
-3. **三、规划**：复用第一段全局分组算出各 worker 的配置（`get_kv_cache_configs()`；若 auto-fit 缩小 `max_model_len`，立刻 `collective_rpc("update_max_model_len", ...)` 同步给 worker），再经 `generate_scheduler_kv_cache_config()` 生成 Scheduler 汇总配置并回写 `num_gpu_blocks`、`block_size`、`hash_block_size`、`cache_hit_alignment_tokens` 与 `get_pipeline_stages()` 的分阶段元数据。
+3. **三、规划**：调用 `plan_kv_cache()`，一次得到 Scheduler 用的汇总配置和每个 worker 的配置。它按 PP stage 投影全局分组，取各 stage 最小 `num_blocks`，并把 `pipeline_stages` 写进 `KVCacheConfig`。若 auto-fit 缩小 `max_model_len`，立刻 `collective_rpc("update_max_model_len", ...)` 同步给 worker；随后回写 `num_gpu_blocks`、`block_size`、`hash_block_size` 与 `cache_hit_alignment_tokens`。
 4. **四、落地**：调用 `initialize_from_config()` 分配物理 KV tensor，再运行 `compile_or_warm_up_model()` 完成编译与热身，最后返回定稿的 `KVCacheConfig` 供后续创建 Scheduler。
 
 > **进阶分支（初读可跳过）：**
@@ -575,7 +575,7 @@ flowchart TB
     end
     subgraph P3["三 规划（auto-fit 缩小时同步 max_model_len）"]
         direction LR
-        C1["get_kv_cache_configs"] --> C2["generate_scheduler_kv_cache_config 写 num_gpu_blocks 与 block_size"]
+        C1["plan_kv_cache：Scheduler 配置 + 每 worker 配置"] --> C2["回写 num_gpu_blocks、block_size 与 pipeline_stages"]
         C2 --> C3["update_kv_cache_capacity 与同步 hash/stage 元数据"]
     end
     subgraph P4["四 落地"]
@@ -592,7 +592,7 @@ flowchart TB
 
 [源码] `vllm/v1/engine/core.py` - `EngineCore._initialize_kv_caches`
 
-[源码] `vllm/v1/core/kv_cache_planning.py` - `resolve_mamba_block_size`、`get_global_kv_cache_groups`、`get_kv_cache_configs`、`get_pipeline_stages`、`finalize_extensible_kv_cache`
+[源码] `vllm/v1/core/kv_cache_planning.py` - `resolve_mamba_block_size`、`get_global_kv_cache_groups`、`plan_kv_cache`、`finalize_extensible_kv_cache`
 
 [源码] `vllm/v1/worker/worker_base.py` - `WorkerBase.notify_kv_cache_ready`
 
@@ -643,6 +643,7 @@ $$
 | `UTILITY` | profile、LoRA、sleep、pause、cache reset、健康探针等 RPC | 间接 |
 | `EXECUTOR_FAILED` | executor 失败回调投递的进程内哨兵 | 否 |
 | `WAKEUP` | shutdown 时唤醒阻塞 `input_queue` 的哨兵 | 否 |
+| `FT_PAUSE` | 在 busy-loop 的 step 边界进入故障恢复暂停 | 否 |
 
 同步 client 为 utility RPC 创建 `concurrent.futures.Future`，异步 client 创建 `asyncio.Future`，以 `call_id` 关联返回结果。若内核侧方法返回的是 `Future`（如等待排空的 `pause_scheduler`），`EngineCoreProc._invoke_utility_method()` 会挂上 done callback 而不阻塞主线程。
 
@@ -984,7 +985,7 @@ stateDiagram-v2
 
 用户调用 `AsyncLLM.pause_generation()` 走的是 `EngineCoreProc.pause_generation()`，它与 `sleep` 等内部路径直接调用的 `pause_scheduler()` 有两处分叉：
 
-1. **拒收新请求**：`pause_generation()` 调完 `pause_scheduler()` 后设置 `reject_new_requests = (mode != "keep")`，`resume_scheduler()` 再将其复位。`_reject_add_while_paused()` 仅豁免 `abort_immediately` 清理标记和已打开的流式会话后续输入；其余新 `ADD` 会收到 `FinishReason.ERROR` + `RequestError(code="engine_paused", retryable=True)`，前端还原为 HTTP 503 的 `RetryableRequestError`（若带 `kv_transfer_params` 还会以 `abort_immediately` 送入 Scheduler 释放远端 KV）。
+1. **拒收新请求**：`pause_generation()` 调完 `pause_scheduler()` 后设置 `reject_new_requests = (mode != "keep")`，`resume_scheduler()` 再将其复位。新 `ADD` 统一走 `_reject_add()`：引擎正在 shutdown 时返回 `engine_shutting_down`，用户暂停且 `reject_new_requests` 为真时返回 `engine_paused`。它只豁免 `abort_immediately` 清理标记和已打开的流式会话后续输入；其余新请求收到 `FinishReason.ERROR` + 可重试 `RequestError`，前端还原为 HTTP 503 的 `RetryableRequestError`（若带 `kv_transfer_params` 还会以 `abort_immediately` 送入 Scheduler 释放远端 KV）。
 2. **`mode="keep"` 保留多模态处理器缓存**：`AsyncLLM.pause_generation()` 只在 `clear_cache and mode != "keep"` 时清理前端 renderer 缓存，`EngineCoreProc.pause_generation()` 同步传 `reset_mm_cache=(mode != "keep")`，因为被冻结的请求恢复后仍可能读取不依赖模型权重的多模态处理器缓存（prefix cache 与 encoder cache 仍按 `clear_cache` 清理）。
 
 ```mermaid
@@ -999,7 +1000,7 @@ sequenceDiagram
     E->>E: reject_new_requests = (mode 不是 keep)
     U->>A: generate(新请求)
     A->>E: ADD
-    E->>E: _reject_add_while_paused
+    E->>E: _reject_add
     E-->>A: EngineCoreOutput(ERROR, engine_paused, retryable)
     A-->>U: RetryableRequestError (503)
     U->>A: resume_generation()
@@ -1010,11 +1011,11 @@ sequenceDiagram
 
 > **读图方法：** 从上到下看一次用户暂停：前半段同时改调度态和拒收开关，中间新来的 `ADD` 被内核直接转成可重试的 503 错误，最后经 `resume_scheduler` 把调度态恢复为 `UNPAUSED` 并复位拒收开关。
 
-[源码] `vllm/v1/engine/core.py` - `EngineCoreProc.pause_generation`、`resume_scheduler`、`_reject_add_while_paused`
+[源码] `vllm/v1/engine/core.py` - `EngineCoreProc.pause_generation`、`resume_scheduler`、`_reject_add`
 
 [源码] `vllm/v1/engine/async_llm.py` - `AsyncLLM.pause_generation`
 
-[测试] `tests/v1/engine/test_engine_core.py` - `test_pause_generation_rejects_new_requests`
+[测试] `tests/v1/engine/test_engine_core.py` - `test_pause_or_shutdown_rejects_new_requests`
 
 ### 3.12.2 完成边界、Sleep 与只释放 KV 物理内存
 

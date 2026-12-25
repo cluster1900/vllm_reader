@@ -3,14 +3,14 @@ title: "第10章 实验、性能分析与优化"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "端到端 benchmark、指标语义、profiling、参数实验、归因和回归验证"
 prerequisites:
   - 第04章
@@ -49,7 +49,7 @@ flowchart TD
 
 > **读图方法：** 这是一条从上到下的单向实验闭环：先定负载与 SLO、测出可复现 baseline，再用指标与 trace 提出假设，每次只做一项可控改动并重复对照，最后过正确性门槛再写结论与适用边界。如果任意一步没过关，都要回到对应上游补证据。
 
-本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交日期 2026-12-07；2026-12-07 核对源码引用）。
+本章绑定源码 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，提交日期 2026-12-25；2026-12-25 核对源码引用）。
 
 ## 阅读目标
 
@@ -190,7 +190,7 @@ chat 适配器（`async_request_openai_chat_completions`）的四处计时语句
 （$=\mathrm{E2EL}+\Delta t_{\mathrm{client\ queue}}$，仅在设置了 max concurrency 且 request rate 有限时），本例是 $0.5+0.2=0.7$ 秒。
 
 **核对：** 随书 `examples/ch10_benchmark_reasoning.py` 的 `RequestTrace(arrival_time=0.0, send_time=0.2, token_times=(0.50, 0.53, 0.60, 0.65, 0.70), prompt_tokens=1)`
-给出的 `client_queue_time`、`ttft`、`itls`、`e2el` 与上面一致（浮点误差在 $10^{-12}$ 秒以内）。在当前版本（`04493a58`）的 vLLM `completions` / `chat` / `responses` 流式适配器中，末尾仅含 `usage` 或终结事件的消息**不会**推进末时间戳，因此默认不设置 `last_response_time` 时即与 vLLM 口径一致（$t_{\mathrm{last}}$ 取最后一个输出 token 事件的时刻）；`last_response_time` 仅作为可选覆盖项，用于兼容会把末尾非 token 帧也计入 E2EL 的旧版或非 vLLM 端点。
+给出的 `client_queue_time`、`ttft`、`itls`、`e2el` 与上面一致（浮点误差在 $10^{-12}$ 秒以内）。在当前版本（`0219e1a3`）的 vLLM `completions` / `chat` / `responses` 流式适配器中，末尾仅含 `usage` 或终结事件的消息**不会**推进末时间戳，因此默认不设置 `last_response_time` 时即与 vLLM 口径一致（$t_{\mathrm{last}}$ 取最后一个输出 token 事件的时刻）；`last_response_time` 仅作为可选覆盖项，用于兼容会把末尾非 token 帧也计入 E2EL 的旧版或非 vLLM 端点。
 
 若输出 token 数 $N_{\mathrm{out}}>1$：
 
@@ -936,6 +936,8 @@ p99 推导网络延迟，因为几个 p99 可能来自不同请求。
 | `vllm:request_prefill_time_seconds` | histogram | prefill 区间 |
 | `vllm:request_decode_time_seconds` | histogram | decode 区间 |
 | `vllm:request_inference_time_seconds` | histogram | 首次调度到末 token 的总推理区间 |
+| `vllm:cudagraph_step_tokens` | histogram，标签 `runtime_mode`、`batch` | 每步未 padding token 数；`_count` 可算 graph 覆盖率 |
+| `vllm:cudagraph_padding_tokens` | counter，标签 `runtime_mode`、`batch` | CUDA Graph padding 累计 token 数 |
 
 表中的 counter 使用 `/metrics` 导出样本名，带 `_total`；源码构造 `Counter` 时可不写该后缀。histogram 表中列的是家族名，实际查询常用 `_bucket`、`_sum`、`_count`。例如 `kv_cache_usage_perc=0.8` 表示池内约 80% 可分配 block 正被引用，不是 0.8%。
 
@@ -946,6 +948,8 @@ p99 推导网络延迟，因为几个 p99 可能来自不同请求。
 [源码] `vllm/v1/metrics/cache_hit_source.py` - `CacheHitSource`
 
 [设计] `docs/design/metrics.md` - 指标类型与导出名称
+
+[设计] `docs/design/cuda_graphs.md` - “Checking CUDA graph coverage”
 
 ### 10.11.3 日志吞吐不是请求总 token 数
 
@@ -1024,12 +1028,13 @@ flowchart LR
 
 > **读图方法：** 从左向右顺着单次 step 追踪：Scheduler 先记录本步逻辑负载，output worker 在 `execute_model` 前和 `sample_tokens` 后各插一个 CUDA event，绝不调用同步等待；等后面某一步轮询到 `end.query()` 为真时，才把已完成的计时记录随输出捎带回前端日志。
 
-使用和解读这套信号时，要记住四个源码边界：
+使用和解读这套信号时，要记住五个源码边界：
 
 - **生效条件（`VllmConfig.gpu_iteration_timing`）**：只有在单 API server 进程、CUDA 生成式模型（非 `mm_encoder_only`）、`uni`/`mp` executor 且启用 V1 多进程时，才由 `make_iteration_timer`（`vllm/v1/worker/iteration_timing.py`）在负责返回结果的 `output_rank` 上创建 `IterationTimer`。不满足时（例如多 API server 或非 CUDA），`EngineCore._untimed_iteration_details` 会退回为只记录每步请求/token 数的无计时日志。
 - **计时区间与非阻塞延迟**：`start_iteration_timing` 与 `finish_iteration_timing` 夹住的 CUDA event 跨度覆盖前向计算、采样与推测解码 drafting，同时也包含同一流上的 host 提交空洞；DP 空转时 `time_dummy_batch` 也会给 dummy step 计时。由于不阻塞 GPU，引擎进入空闲前的最后几步计时会留到下一次 step 才顺带吐出。
 - **调度负载快照（`ScheduledWorkload`）**：`make_scheduled_workload`（`vllm/v1/metrics/iteration_workload.py`）在每步推进进度前，统计本步 prefill 与 decode 请求的上下文 token 总和以及长度方差（`sum_prefill_kv_tokens`、`var_prefill_length`、`sum_decode_kv_tokens`、`var_decode_kv_tokens`）。在异步调度加推测解码下，decode 上下文可能略大于最终值（包含上一步可能被拒的 draft tokens）。
 - **排队负载快照（`QueuedWorkload`）**：`QueuedWorkloadTally` 维护等待队列中请求的数量、token 总和与方差，并将被抢占（`PREEMPTED`）或等待远端 KV（`WAITING_FOR_REMOTE_KVS`）的请求归入 decode 队列视角，其余等待请求归入 prefill 队列视角。它记录的是**逻辑 token 数**而非物理 KV block 占用，且在构造 `SchedulerStats` 时采样，时刻可能晚于 `iteration_records` 中延迟回报的 GPU step。
+- **引擎空闲标记**：打开迭代细节日志后，`SchedulerStats.engine_idle` 记录引擎进入/离开空闲；`LoggingStatLogger` 另用吞吐启发式得到 `engine_is_idle`，只用来降低空闲期日志级别。两者不要混用。
 
 [源码] `vllm/v1/worker/iteration_timing.py` - `IterationTimer`、`make_iteration_timer`、`start_iteration_timing`、`finish_iteration_timing`、`time_dummy_batch`
 
@@ -1907,7 +1912,7 @@ Pareto dominance。
 该脚本不会启动 vLLM、发送 HTTP 或测量 GPU。它用于让读者在 CPU 上验证指标公式，并分析
 逐 token 的教学 timestamps。若直接分析真实 vLLM benchmark 导出的 SSE 事件，必须额外
 提供服务端实际输出 token 数（`completion_tokens`），不能把事件条数当作 token 数；而
-当前版本（`04493a58`）的 vLLM completions/chat/responses 流式适配器都在最后一个输出
+当前版本（`0219e1a3`）的 vLLM completions/chat/responses 流式适配器都在最后一个输出
 token 事件处结束 E2EL（末尾 usage-only 或终结帧不延长 E2EL），因此无需设置
 `last_response_time`——该参数仅作为可选覆盖项，用于兼容把末尾非 token 帧也计入 E2EL
 的旧版或非 vLLM 端点。GPU 性能结论必须来自真实环境，记录在

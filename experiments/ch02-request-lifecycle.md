@@ -1,6 +1,6 @@
 # 第 02 章请求生命周期实验记录
 
-日期：2026-12-07
+日期：2026-12-25
 
 ## 目标
 
@@ -12,12 +12,12 @@
 ## 环境
 
 ```text
-OS: Linux 6.18.65
+OS: Linux 6.12.120+
 Architecture: x86_64
-Python: 3.12.16
+Python: 3.12.3
 PyTorch: not executed
 CUDA: unavailable
-vLLM source commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+vLLM source commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 ```
 
 ## 命令
