@@ -768,7 +768,7 @@ flowchart TB
 
 [源码] `vllm/v1/worker/extensible_kv_cache.py` - `ExtensibleKVCache`、`ensure_kv_cache_blocks`、`extend_kv_cache`
 
-[源码] `vllm/v1/core/kv_cache_planning.py` - `finalize_extensible_kv_cache`、`shrink_kv_cache_configs`
+[源码] `vllm/v1/core/kv_cache_planning.py` - `finalize_extensible_kv_cache`
 
 [源码] `vllm/v1/worker/gpu_worker.py` - `Worker.compile_or_warm_up_model`
 

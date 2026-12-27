@@ -1020,7 +1020,7 @@ flowchart TD
 > 只有 Mamba 满足菱形全部三个条件时才会走右侧复用快速路径；普通 attention 层总是走左侧 `AttentionGroup`
 > 的正常 build 路径。
 
-若打开 `cache_config.kv_sharing_fast_prefill`，且当前没有启用 PCP，模型末尾又有一段只共享 KV、自己不再写新 KV 的层，`init_attn_backend()` 会把这些层换成 `AttentionBackend.get_fast_prefill_backend_cls()` 给出的 fast prefill backend。`FastPrefillHelper.prepare()` 只在“本步有 prefill、不是 FULL graph、不是多 ubatch、也没有 LoRA”时武装这条路径，让 prefill 可以在生成 KV 的层之后提前结束。decode、CUDA Graph 捕获或 PCP 路径仍走原来的 backend。
+若打开 `cache_config.kv_sharing_fast_prefill`，且模型末尾有一段只共享 KV、自己不再写新 KV 的层，`init_attn_backend()` 会把这些层换成 `AttentionBackend.get_fast_prefill_backend_cls()` 给出的 fast prefill backend。`GPUModelRunner` 只在未启用 PCP 时创建 `FastPrefillHelper`；`FastPrefillHelper.prepare()` 只在“本步有 prefill、不是 FULL graph、不是多 ubatch、也没有 LoRA”时武装这条路径，让 prefill 可以在生成 KV 的层之后提前结束。decode 或 CUDA Graph 捕获时这条路径不会武装；PCP 开启时也不会创建 helper，因此不会武装 fast prefill。未武装时，KV-sharing 层仍按完整 batch 跑。
 
 **设计含义：** metadata 构造位于每轮热路径上。持久 buffer、设备端长度计算和复用快速路径都不是零碎技巧，
 而是避免热路径出现隐式 CPU-GPU 同步和临时内存分配的关键设计。

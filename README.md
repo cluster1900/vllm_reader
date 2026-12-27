@@ -12,7 +12,7 @@
 ## 当前基线
 
 - 上游仓库：`vllm-project/vllm`
-- 最新 GitHub Release：`v0.35.0`（2026-12-08）。`v0.36.0` 是 2026-12-24 的 git tag，位于 `releases/v0.36.0`，与当前 `main` 已分叉，不能当作本基线的祖先。
+- 最新 GitHub Release：`v0.36.0`（2026-12-25）。其 tag 位于 `releases/v0.36.0`，与本基线 `0219e1a3` 分叉，不是祖先。
 - 上游 Python 要求：`>=3.11,<3.15`
 - Commit：`0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，提交日期 2026-12-25；标题 “[Docker][Snapshot] Upgrade bundled CRIU from 4.2.1 to 4.3.1 (#73534)”）
 - 基线钉扎日期：2026-12-25

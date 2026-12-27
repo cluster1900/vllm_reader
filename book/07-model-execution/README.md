@@ -1022,7 +1022,7 @@ sequenceDiagram
 `GPUModelRunner.sample_tokens()` 是单步执行的收尾核心，按是否为 PP 最后一个 rank 分成两条路：
 
 - **非末 PP rank：** 若启用了 PCP（Prefill Context Parallelism，预填充上下文并行，详见第 09 章），先切回 `pcp_manager.global_batch`。这不是让非末 rank 自己采样，而是让 `pp_handler.receive` 按全局请求顺序记账；随后登记侧流接收，乐观推进本地 `num_computed_tokens`，收集 KV/EC（Encoder Cache，多模态编码器缓存）connector 输出并返回 connector-only 输出。
-- **末 PP rank（单卡与纯 TP 均走此路）：** 若启用 PCP，先 `restore_for_sampling()` 把 hidden states 收齐，并拿回带采样元数据的全局 `InputBatch`（局部 PCP batch 不再携带 `logits_indices`）。然后依次完成目标 token 采样、可选 PP 广播、prompt logprobs 计算、创建 `AsyncOutput` 启动异步 D2H 拷贝、收集本步 KV 传输结果、后处理更新持久请求状态（`postprocess_sampled`），以及可选的投机解码 draft 生成与广播。
+- **末 PP rank（单卡与纯 TP 均走此路）：** 若启用 PCP，先 `restore_for_sampling()` 把 hidden states 收齐，并拿回带采样元数据的全局 `InputBatch`（`partition_batch` 不再为局部 batch 单独写 `logits_indices`，该字段仍通过 `dataclasses.replace` 继承全局值）。然后依次完成目标 token 采样、可选 PP 广播、prompt logprobs 计算、创建 `AsyncOutput` 启动异步 D2H 拷贝、收集本步 KV 传输结果、后处理更新持久请求状态（`postprocess_sampled`），以及可选的投机解码 draft 生成与广播。
 
 ```mermaid
 flowchart TD
@@ -1048,7 +1048,7 @@ flowchart TD
 1. **无可用 draft 时整步跳过：** Scheduler 通过 `_drafts_unused` 检查每个被调度请求（如非末尾 prefill chunk 或本步必然触达 `max_tokens`）；若整批请求都用不上 draft，则在 `SchedulerOutput` 中置 `skip_drafts=True`。Runner 在 `execute_model` 中汇总该标志（多 DP 时需所有 DP rank 均跳过才生效），为真时把 `num_spec_tokens_to_schedule` 记为 `0`，跳过本步 draft 提案，同时关闭 PP 的 `broadcast_drafts` 与 `recv_drafts`。
 2. **辅助输出交接：** 路由专家等辅助输出不再硬编码进 `ExecuteModelState`，而是由 `aux_output_connector` 在 `execute_model` 开头 `begin_step()`、在 `sample_tokens` 中 `prepare_output()` 产出 `pending_aux_output` 交给 `AsyncOutput`，等拷贝 event 完成后再组装进 `ModelRunnerOutput`。
 3. **Drafter KV 写入同步：** 因为 `AsyncOutput` 的 D2H 拷贝排在 drafter 运行之前，如果 KV connector 声明 `requires_step_completion` 且存在 speculator，末尾会调用 `async_output.wait_for_stream(self.main_stream)` 确保输出交付前 drafter 的 KV 写入已完成。
-4. **草稿可以提前停：** 自回归 drafter 可打开 `draft_early_exit`。drafter 在 GPU 上决定本步实际写出多少 draft；验证前 `_get_num_drafted_and_verified` 再用 `clamp_num_drafted` 把计数截到这份实际长度，后面没写的槽位不当作已提出的草稿。自适应验证（`AdaptiveVerificationManager`）则在 `gather_batch_req_state` 用 `get_num_tokens` 决定本步 token 数；非 PCP 路径上，`execute_model` 还会在 CUDA Graph dispatch 前调用 `refill_draft_budget`。PCP 开启时跳过这次 refill，改由 `pcp_manager.get_num_tokens_for_dispatch` 给出 dispatch 宽度。
+4. **草稿可以提前停：** 自回归 drafter 可打开 `draft_early_exit`。drafter 在 GPU 上决定本步实际写出多少 draft；验证前 `_get_num_drafted_and_verified` 再用 `clamp_num_drafted` 把计数截到这份实际长度，后面没写的槽位不当作已提出的草稿。自适应验证（`AdaptiveVerificationManager`）则在 `gather_batch_req_state` 用 `get_num_tokens` 决定本步 token 数；非 PCP 路径上，`execute_model` 在 CUDA Graph dispatch 之后调用 `refill_draft_budget`，在已选定的图宽度内补回被裁掉的 draft。PCP 开启时跳过这次 refill，改由 `pcp_manager.get_num_tokens_for_dispatch` 给出 dispatch 宽度。
 
 [源码] `vllm/v1/worker/gpu/model_runner.py` - `GPUModelRunner.sample_tokens`、`GPUModelRunner._get_num_drafted_and_verified`、`GPUModelRunner.gather_batch_req_state`
 
@@ -1150,7 +1150,7 @@ flowchart TD
 
 [源码] `vllm/v1/worker/gpu/spec_decode/__init__.py` - `init_speculator`
 
-[测试] `tests/test_config.py` - `test_model_runner_supports_speculative_method`、`test_model_runner_supports_custom_logits_processors`、`test_rocm_keeps_compiled_deepseek_defaults`
+[测试] `tests/test_config.py` - `test_model_runner_supports_speculative_method`、`test_model_runner_supports_custom_logits_processors`
 
 ### 7.22.1 投机解码扩展案例：XPress 与 FLy
 

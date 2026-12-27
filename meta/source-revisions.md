@@ -149,7 +149,7 @@
 - Previous baseline: `04493a58325153c58b373ef0546ddc87a6ef036a`（2026-12-07；GitHub compare 显示其后 `main` 前进 1463 个提交）
 - Dirty: `false`
 - Python 要求：仍为 `>=3.11,<3.15`
-- 发布对照：最新 GitHub Release 为 `v0.35.0`（2026-12-08）。git tag `v0.36.0`（`770a0d5e`，2026-12-24）位于 `releases/v0.36.0`，与当前 `main` 分叉（compare：`main` 相对该 tag ahead 830 / behind 18），因此正文不把 `v0.36.0` 写成当前基线祖先。
+- 发布对照：最新 GitHub Release 为 `v0.36.0`（2026-12-25）。其 tag（`770a0d5e`）位于 `releases/v0.36.0`，与本基线 `0219e1a3` 分叉（compare：`main` 相对该 tag ahead 830 / behind 18），因此正文不把 `v0.36.0` 写成当前基线祖先。
 - 本轮主要上游事实更新：
   - Ch01：top-k/top-p 实现迁到 `vllm/v1/worker/gpu/sample/`，CPU 回退单独落在 `vllm/v1/worker/cpu/topk_topp_sampler.py`；`ThinkingBudgetState` 在 processor 循环之后执行，trace replay 可覆盖已采样 token。
   - Ch02：chat 入口补上 `OpenAIServingChat.render_chat_request`。

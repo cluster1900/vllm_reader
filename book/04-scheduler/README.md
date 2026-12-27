@@ -793,7 +793,7 @@ $$
 
 **怎么算出来：** 在途 prefill 与 placeholder 存在重叠，取较大者扣除偏保守。例：$\mathrm{pos}_{\mathrm{mm}}=4, N_{\mathrm{mm}}=10$（末尾 14），调度后 $N_{\mathrm{computed}}=16, N_{\mathrm{in\ flight}}=4, N_{\mathrm{placeholders}}=0$ 时 $N_{\mathrm{confirmed}}=16-\max(0,4)=12<14$ 保留；待在途归零后 $N_{\mathrm{confirmed}}=16\ge 14$ 释放。
 
-**核对：** `vllm/v1/core/sched/scheduler.py` - `_get_encoder_input_updates`；`tests/v1/core/test_scheduler.py` - `test_cpu_encoder_input_updates_wait_for_completed_prefill`、`test_cpu_encoder_input_updates_resume_and_abort`、`test_cpu_encoder_input_updates_restore_after_kv_load_failure`。
+**核对：** `vllm/v1/core/sched/scheduler.py` - `_get_encoder_input_updates`；`tests/v1/core/test_scheduler.py` - `test_cpu_encoder_input_updates_wait_for_completed_prefill`、`test_cpu_encoder_input_updates_resume_and_abort`、`test_cpu_encoder_input_updates_resend_after_kv_load_failure`。
 
 ## 4.18 为什么 Schedule 后立即乐观推进
 
