@@ -575,8 +575,8 @@ flowchart TB
     end
     subgraph P3["三 规划（auto-fit 缩小时同步 max_model_len）"]
         direction LR
-        C1["plan_kv_cache：Scheduler 配置 + 每 worker 配置，并写入 pipeline_stages"] --> C2["回写 num_gpu_blocks、block_size、hash_block_size 与 cache_hit_alignment_tokens"]
-        C2 --> C3["update_kv_cache_capacity（非 extensible）"]
+        C1["plan_kv_cache：Scheduler 配置 + 每 worker 配置，并写入 pipeline_stages"] --> C2["回写 num_gpu_blocks 与 block_size"]
+        C2 --> C3["update_kv_cache_capacity（非 extensible），再解析并回写 hash_block_size 与 cache_hit_alignment_tokens"]
     end
     subgraph P4["四 落地"]
         direction LR
