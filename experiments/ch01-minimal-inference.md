@@ -2,11 +2,11 @@
 
 本记录仅验证不依赖 GPU 的 CPU 教学程序与单元测试；真实 GPU 推理 trace 尚未执行，因此第 01 章保持 `draft`。
 
-- Source commit: `04493a58325153c58b373ef0546ddc87a6ef036a`
-- Date: 2026-12-07
+- Source commit: `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`
+- Date: 2026-12-25
 - Hardware: `x86_64` CPU（无可用 GPU）
-- OS: Linux 6.18.65
-- Python: 3.12.16
+- OS: Linux 6.12.120+
+- Python: 3.12.3
 - PyTorch / CUDA: 当前环境未执行 CUDA 路径
 - vLLM install mode: 仅静态只读读取同级 `../vllm`
 - Model: 固定随机权重的单层、单头教学 decoder

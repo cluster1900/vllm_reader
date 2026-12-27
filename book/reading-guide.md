@@ -12,9 +12,9 @@ EngineCore、Scheduler、KV Cache、PagedAttention、模型执行、CUDA Graph �
 ## 源码基线
 
 - 源码仓库：`vllm-project/vllm`
-- Commit: `04493a58325153c58b373ef0546ddc87a6ef036a`（提交日期 2026-12-07）
+- Commit: `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（提交日期 2026-12-25）
 - 源码分支：`main`（工作区无未提交修改）
-- 最近文档与源码核对：`2026-12-07`
+- 最近文档与源码核对：`2026-12-25`
 - 真实 GPU 运行验证：尚未完成
 
 章节中的“源码事实”均绑定上述 revision。标为 `draft` 的章节表示正文已经形成，但真实

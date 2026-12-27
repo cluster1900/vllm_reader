@@ -1,6 +1,6 @@
 # 第 07 章实验：从 SchedulerOutput 到 ModelRunnerOutput
 
-本实验绑定 vLLM commit `04493a58325153c58b373ef0546ddc87a6ef036a`，目标是分层验证执行栈，
+本实验绑定 vLLM commit `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`，目标是分层验证执行栈，
 而不是只记录一次端到端耗时。下文的 CPU 契约程序与单元测试已可在无 GPU 环境运行；
 GPU 实验步骤与结果模板属于待执行方案，不表示已在真实 GPU 上运行。
 
@@ -40,7 +40,7 @@ actual graph pool memory after capture
 
 ## D. Golden-output 基线验证
 
-在固定基线 `04493a58` 上先固定输出，再做优化或功能组合对照：
+在固定基线 `0219e1a3` 上先固定输出，再做优化或功能组合对照：
 
 ```bash
 # MODEL 指向目标模型；先完成预热，再保存结果。

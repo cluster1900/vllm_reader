@@ -3,14 +3,14 @@ title: "第02章 vLLM 全景与一次请求的生命周期"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "V1 文本生成主链；覆盖离线 LLM.generate 和 OpenAI-compatible 在线 chat 入口"
 prerequisites:
   - 第01章
@@ -40,7 +40,7 @@ prerequisites:
 structured output、speculative decoding 和分离式 prefill/decode 只在它们改变主链边界时
 指出，不展开内部算法。
 
-本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，2026-12-07 核对源码）。
+本章绑定源码 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，2026-12-25 核对源码）。
 
 ## 阅读目标
 
@@ -283,6 +283,7 @@ LLM.generate
 POST /v1/chat/completions
   -> OpenAIServingChat.create_chat_completion
   -> OpenAIServingChat._create_chat_completion
+  -> OpenAIServingChat.render_chat_request
   -> OnlineRenderer.render_chat
   -> AsyncLLM.generate
   -> per-request RequestOutputCollector
@@ -1052,7 +1053,7 @@ python3 examples/ch02_request_lifecycle.py
 python3 -m unittest tests/test_ch02_request_lifecycle.py
 ```
 
-2026-12-07 在本项目环境中的输出（12 个测试全部通过）：
+2026-12-25 在本项目环境中的输出（12 个测试全部通过）：
 
 ```text
 offline final outputs:
@@ -1188,7 +1189,7 @@ Worker 会缓存请求的稳定数据。第一次调度发送完整 `NewRequestD
 
 本章完成了三类验证：
 
-1. **源码静态核对**：基于 commit `04493a58325153c58b373ef0546ddc87a6ef036a`，从离线与在线两个入口逐跳核对至 EngineCore、执行层和输出层。
+1. **源码静态核对**：基于 commit `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`，从离线与在线两个入口逐跳核对至 EngineCore、执行层和输出层。
 2. **上游测试交叉验证**：核对 collector merge、abort、pause 拒单、final-step abort 竞争等测试锚点。
 3. **CPU 教学实验**：运行生命周期模拟器及 12 个单元测试，全部通过。
 

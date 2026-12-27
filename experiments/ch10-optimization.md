@@ -1,7 +1,7 @@
 # 第10章性能实验与优化报告
 
 > 本文件是待填写的性能实验模板（绑定 vLLM commit
-> `04493a58325153c58b373ef0546ddc87a6ef036a`）。当前机器仅通过了无 GPU 的
+> `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`）。当前机器仅通过了无 GPU 的
 > `examples/ch10_benchmark_reasoning.py` 指标教学测试；空白表格不代表零值或已通过，
 > 每个 treatment 只改变已声明的因素，所有真实运行结果须同时经过性能与正确性门槛。
 
@@ -22,7 +22,7 @@
 |---|---|
 | 日期 | |
 | Reader commit / dirty diff | |
-| vLLM commit / dirty diff | `04493a58325153c58b373ef0546ddc87a6ef036a` / |
+| vLLM commit / dirty diff | `0219e1a3ead00322fb63023ee511f4b0e7c22d5a` / |
 | 模型 revision | |
 | tokenizer revision | |
 | quantization / KV dtype | |
@@ -65,7 +65,7 @@
 | CUDA Graph capture 状态 | |
 | 是否包含 detokenize | |
 | TTFT 起止点 | 请求函数内 `session.post` 调用前计时点 → 首个被适配器计入的事件 |
-| E2EL 起止点 | 同一计时起点 → 最后一个输出 token 事件（当前 vLLM `04493a58` 流式适配器末尾 usage-only / 终结帧不延长 E2EL；若测非 vLLM 端点须注明差异） |
+| E2EL 起止点 | 同一计时起点 → 最后一个输出 token 事件（当前 vLLM `0219e1a3` 流式适配器末尾 usage-only / 终结帧不延长 E2EL；若测非 vLLM 端点须注明差异） |
 | client queue 是否单列 | |
 | `--enable-logging-iteration-details` / GPU 迭代计时 | |
 | profiler 是否开启 | |

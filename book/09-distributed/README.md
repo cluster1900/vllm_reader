@@ -3,14 +3,14 @@ title: "第09章 分布式与多 GPU 推理"
 status: draft
 source_repository: vllm-project/vllm
 source_path: ../vllm
-source_commit: 04493a58325153c58b373ef0546ddc87a6ef036a
+source_commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
 source_branch: main
 source_dirty: false
-verified_at: 2026-12-07
+verified_at: 2026-12-25
 content_complete: true
 runtime_verified: false
 audience: "初中级程序员和软件工程类学生；具备 Python 基础，不要求推理系统背景"
-pedagogy_reviewed_at: 2026-12-07
+pedagogy_reviewed_at: 2026-12-25
 scope: "TP、PP、DP、EP、PCP、DCP 的进程拓扑、通信语义、执行器、负载均衡与多机排障"
 prerequisites:
   - 第03章
@@ -45,7 +45,7 @@ prerequisites:
 engine，控制面仍可能汇总各 engine 的队列和 KV 使用率；启用 MoE wide EP 后，不同 DP
 rank 还会进入同一专家通信域。
 
-本章绑定源码 revision `04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，提交日期 2026-12-07）。
+本章绑定源码 revision `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，提交日期 2026-12-25）。
 
 ## 阅读目标
 
@@ -1320,7 +1320,7 @@ flowchart TB
 | 是否增加 worker world size | 是 | 否，复用已有 ranks |
 | 主要 ownership | prefill token chunks | KV token/context shards |
 | 结果恢复 | hidden all-gather 与原序重排 | partial attention 的 LSE 加权合并 |
-| 主要实现入口 | `vllm/v1/worker/gpu/pcp_manager.py` | `vllm/v1/attention/ops/dcp.py`、`vllm/v1/worker/cp_utils.py` |
+| 主要实现入口 | `vllm/v1/worker/gpu/pcp_manager.py` | `vllm/v1/attention/ops/dcp.py`、`vllm/v1/worker/gpu/cp_utils.py` |
 
 ### 9.9.2 PCP 的 DualChunkSwap
 
@@ -1413,9 +1413,9 @@ flowchart LR
 
 PCP 目前不是无条件通用开关，`PCPManager.validate_config` 与平台/模型校验会拒绝不支持的组合：
 
-- **模型与特性**：仅支持 MLA；不支持 encoder-decoder 与 LoRA；多模态输入仅支持 CUDA 上的 `DeepseekV41ForCausalLM`。
-- **投机解码**：通过各 speculator 配置类的 `pcp_unsupported_reason(parallel_config)` 判断（`vllm/v1/worker/gpu/spec_decode/speculator_config.py`），目前仅放行 `supports_pcp = True` 的 DSpark（若 draft 用 MLA 则要求 `DCP` 为 1 或 `PCP`）与单模块 MTP（多模块 MTP 仍禁用）；启用投机解码时由 `PCPManager.sync_drafts` 从 PCP rank 0 广播 draft 以保证各 rank 验证同一份提议。
-- **PCP + DCP 与 CUDA Graph**：`PCP` 与 `DCP > 1` 同开仅支持 sparse MLA 且要求 `dcp_comm_backend="ag_rs"`；sparse MLA 且 `DCP=1` 时，仅 `deepseek_v32` 与 `glm_moe_dsa` 允许非 NONE CUDA Graph；full CUDA Graph 仅允许 decode 分离例程（`FULL_DECODE_ONLY` 或 `FULL_AND_PIECEWISE`）。
+- **模型与特性**：仅支持 MLA；不支持 encoder-decoder 与 LoRA；多模态输入在 CUDA 上支持 `DeepseekV41ForCausalLM`、`KimiVLForConditionalGeneration` 与 `KimiK25ForConditionalGeneration`。
+- **投机解码**：通过各 speculator 配置类的 `pcp_unsupported_reason(parallel_config)` 判断（`vllm/v1/worker/gpu/spec_decode/speculator_config.py`），目前仅放行 `supports_pcp = True` 的 DSpark（若 draft 用 MLA 则要求 `DCP` 为 1 或 `PCP`）与单模块 MTP（多模块 MTP 仍禁用）；启用投机解码时由 `PCPManager.sync_drafts` 从 PCP rank 0 广播 draft 以保证各 rank 验证同一份提议。采样元数据留在全局 batch：`partition_batch` 不再给局部 batch 写 `logits_indices`，末 rank 用 `restore_for_sampling()` 取回 `global_batch`。
+- **PCP + DCP 与 CUDA Graph**：`PCP` 与 `DCP > 1` 同开仅支持 sparse MLA 且要求 `dcp_comm_backend="ag_rs"`。sparse MLA 且 `DCP=1` 时，CUDA Graph 是否可用按**每一层**的 `supports_sparse_pcp_cudagraph` 判断，而不是按模型名白名单；某层为假就要求 `cudagraph_mode=NONE`。full CUDA Graph 仅允许 decode 分离例程（`FULL_DECODE_ONLY` 或 `FULL_AND_PIECEWISE`）。
 - **平台与模型专属约束**：独立 CPU runner 不支持 PCP/DCP（`vllm/config/vllm.py`）；具体模型在 CUDA 与 ROCm 上还有额外组合检查——例如 DeepSeek-V4.1 在 NVIDIA 上仅支持**非 Ampere（非 SM80）GPU 且须使用 FlashMLA sparse 注意力后端**（`vllm/models/deepseek_v41/nvidia/model.py` 的 `_select_dsv4_attn_cls`），而在 ROCm 上目前要求 `PP=DP=DCP=1` 且关闭 microbatching、投机解码、KV transfer、prefix caching、**MegaMoE（`aiter_mega_moe`）与 `monokernel`**（`vllm/models/deepseek_v41/amd/model.py` 的 `_validate_pcp_config`）。
 
 [源码] `vllm/v1/worker/gpu/pcp_manager.py` - `PCPManager`、`PCPBatchMetadata`、`maybe_build_pcp_manager`
@@ -1555,7 +1555,9 @@ flowchart TB
 
 [源码] `vllm/v1/attention/ops/dcp.py` - `MLADCPManager`、`cp_lse_ag_out_rs`、`cp_lse_ag_out_ar`、`dcp_a2a_lse_reduce`、`_lse_weighted_combine`
 
-[源码] `vllm/v1/worker/cp_utils.py` - `split_dcp_context_queries`、`run_split_fa2_dcp_context_attention`
+[源码] `vllm/v1/attention/ops/dcp.py` - `split_dcp_context_queries`、`run_split_fa2_dcp_context_attention`
+
+[源码] `vllm/v1/worker/gpu/cp_utils.py` - `check_attention_cp_compatibility`
 
 [测试] `tests/distributed/test_dcp_a2a.py` - `TestLSEWeightedCombine`、`test_distributed_packed_a2a_matches_reference`
 
@@ -1868,14 +1870,14 @@ flowchart TD
     G --> H[initialize_model_parallel groups]
     H --> I[load_model + create_pp_transport]
     I --> I2[get_kv_cache_layer_configs + determine_available_memory]
-    I2 --> I3[get_kv_cache_configs：算出 KV block 数]
+    I2 --> I3[plan_kv_cache：算出 KV block 数]
     I3 --> J[initialize_from_config：分配本地 KV cache]
     J --> K[compile and warm up]
 ```
 
 > **读图方法：** 自上而下按因果顺序读。重点留意 `I` 到 `J` 之间：`load_model` 末尾创建 `PPTransport` 后，再测可用显存并计算 KV block 数（因此传输缓冲区已被计入显存预算），最后才分配 KV Cache 并编译预热。
 
-源码落点：`WorkerProc` 依次调 `init_device`、`load_model`（含 `create_pp_transport`）；随后 `EngineCore._initialize_kv_caches`（`vllm/v1/engine/core.py`）依次执行 `get_kv_cache_layer_configs` → `adjust_dcp_kv_cache_interleave_size` → `determine_available_memory` → `get_kv_cache_configs` → `initialize_from_config` → `compile_or_warm_up_model`。
+源码落点：`WorkerProc` 依次调 `init_device`、`load_model`（含 `create_pp_transport`）；随后 `EngineCore._initialize_kv_caches`（`vllm/v1/engine/core.py`）依次执行 `get_kv_cache_layer_configs` → `adjust_dcp_kv_cache_interleave_size` → `determine_available_memory` → `plan_kv_cache` → `initialize_from_config` → `compile_or_warm_up_model`。
 
 ### 9.13.2 运行阶段：TP+PP 的一个 step
 
@@ -2239,7 +2241,7 @@ python3 -m unittest tests.test_ch09_parallel_topology
 
 ## 9.23 源码阅读索引
 
-建议按以下顺序对照 `04493a58325153c58b373ef0546ddc87a6ef036a` 源码阅读：
+建议按以下顺序对照 `0219e1a3ead00322fb63023ee511f4b0e7c22d5a` 源码阅读：
 
 1. `vllm/config/parallel.py`：`ParallelConfig`、world size、本地 GPU 换算、all2all 自动选择、DBO 与 `sync_dp_state`。
 2. `vllm/distributed/parallel_state.py`：`GroupCoordinator` 与各类 process group 构造（含 DCP 排序）。
@@ -2253,7 +2255,7 @@ python3 -m unittest tests.test_ch09_parallel_topology
 10. `vllm/v1/executor/abstract.py`、`uniproc_executor.py`、`multiproc_executor.py`、`ray_executor_v2.py`：四类执行器与并发启动。
 11. `vllm/model_executor/layers/fused_moe/`：`config.py`、`expert_map_manager.py`、`runner/moe_runner.py`、`modular_kernel.py`、`all2all_utils.py`、`prepare_finalize/mooncake_ep.py`。
 12. `vllm/entrypoints/serve/elastic_ep/`、`vllm/distributed/elastic_ep/`、`vllm/v1/engine/async_llm.py`：Elastic EP HTTP 入口、状态机、执行器与外部 LB 协调。
-13. `vllm/v1/worker/gpu/pcp_manager.py`、`vllm/v1/worker/cp_utils.py`（CP 兼容性检查、DCP context attention 跳过判定与查询拆分）、`vllm/v1/worker/gpu/cp_utils.py`（GPU Triton kernel 计算 DCP 本地序列长度 `_dcp_local_seq_lens_kernel` 与本地槽位映射 `cp_local_slot`）、`vllm/v1/attention/ops/dcp.py`、`vllm/v1/core/kv_cache_utils.py`、`vllm/config/vllm.py`：PCP DualChunkSwap、DCP LSE 合并与 KV 对齐。
+13. `vllm/v1/worker/gpu/pcp_manager.py`、`vllm/v1/worker/gpu/cp_utils.py`（`check_attention_cp_compatibility`、DCP 本地序列长度 `_dcp_local_seq_lens_kernel` 与本地槽位映射 `cp_local_slot`）、`vllm/v1/attention/ops/dcp.py`（含 `split_dcp_context_queries`、`run_split_fa2_dcp_context_attention`）、`vllm/v1/core/kv_cache_utils.py`、`vllm/config/vllm.py`：PCP DualChunkSwap、DCP LSE 合并与 KV 对齐。
 14. `vllm/v1/worker/ubatching.py`：DBO 双微批流与事件切换。
 15. `tests/distributed/`、`tests/v1/engine/`、`tests/v1/worker/`、`tests/v1/core/test_dp_prefill_hold.py`：边界条件与回归测试。
 

@@ -1,7 +1,7 @@
 # 章节源码映射
 
 本文件回答“十章是否与当前代码一一对应”。映射基线为
-`04493a58325153c58b373ef0546ddc87a6ef036a`（vLLM `main`，2026-12-07 升级；前一基线 `05caae03`），机器可读版本见
+`0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（vLLM `main`，2026-12-25 升级；前一基线 `04493a58`），机器可读版本见
 `meta/chapter-source-map.json`。
 
 这里的“一一对应”不是指一章只能对应一个文件，而是指：每章有清楚且互不混淆的
@@ -12,13 +12,13 @@
 |---|---|---|---|
 | 01 | 建立自回归推理、prefill/decode、KV 与 sampling 基础 | `vllm/model_executor/models/llama.py`、`vllm/model_executor/layers/attention/attention.py`、`vllm/sampling_params.py`、GPU `Sampler`、`apply_top_k_top_p_triton`、`PenaltiesState` | 只建立模型计算与采样直觉，不解释服务调度 |
 | 02 | 给出离线/在线请求的端到端地图 | `vllm/entrypoints/llm.py`、offline utils、`BaseRenderer`/`OnlineRenderer`、`OpenAIServingChat`、`AsyncLLM`、core client、输入/输出处理器（含 `packed_logprobs`） | ZMQ 多进程是在线主线；单 rank `UniProcExecutor` 的 Worker 位于 EngineCore 进程；Decisions / System One 作为协议面扩展入口简述，不喧宾夺主 |
-| 03 | 解释 Engine 门面、client、EngineCore 生命周期和 IPC | `LLMEngine`、`EngineCoreClient`、`EngineCore`、`EngineCoreProc`、`EngineCoreActor`、`ThreadedWatchDog`、`/health_generate` | 不展开 Scheduler 算法和 GPU tensor 构造；`max_concurrent_batches` 随 `PP + async_scheduling_depth - 1` 扩展 |
+| 03 | 解释 Engine 门面、client、EngineCore 生命周期和 IPC | `LLMEngine`、`EngineCoreClient`、`EngineCore`、`EngineCoreProc`、`EngineCoreActor`、`plan_kv_cache`、`_reject_add`、`ThreadedWatchDog`、`/health_generate` | 不展开 Scheduler 算法和 GPU tensor 构造；`max_concurrent_batches` 随 `PP + async_scheduling_depth - 1` 扩展 |
 | 04 | 解释 token 级调度与 Continuous Batching | `Scheduler`、`AsyncScheduler`、`SchedulerOutput`、`RequestQueue`、`Request`、`PrefillHold`、`PPMicrobatchCap` | 负责“算谁、算多少”，不负责 kernel 如何计算；覆盖 `async_scheduling_depth`、`async_kv_waiting` 与缓存感知准入 |
-| 05 | 解释 KV 规格、启动容量和 block 生命周期 | 两轴模型（物理布局 `KVCacheSpec`/`KVCacheLayout` + 策略 `ManagerConfig` → `KVCacheLayerConfig` → `KVCacheGroup`）、`CacheConfig.DEFAULT_BLOCK_SIZE`、`ExtensibleKVCache`、`kv_cache_planning`、`KVCacheConfigBuilder`、`Worker.determine_available_memory`、`KVCacheManager`、`BlockPool`、coordinator、single-type managers | 常规命中以完整 block 为主；混合 KV 支持条件化 partial-tail 命中、CoW 与 Mamba detached prefill checkpoint；不展开 kernel 寻址 |
+| 05 | 解释 KV 规格、启动容量和 block 生命周期 | 两轴模型（物理布局 `KVCacheSpec`/`KVCacheLayout` + 策略 `ManagerConfig` → `KVCacheLayerConfig` → `KVCacheGroup`）、`plan_kv_cache`、`CacheConfig.DEFAULT_BLOCK_SIZE`、`ExtensibleKVCache`、`KVCacheConfigBuilder`、`Worker.determine_available_memory`、`KVCacheManager`、`BlockPool`、coordinator、single-type managers（含 HiSparse 三层与 `SparseSlidingWindowManager`） | 常规命中以完整 block 为主；混合 KV 支持条件化 partial-tail 命中、CoW 与 Mamba detached prefill checkpoint；不展开 kernel 寻址 |
 | 06 | 解释 block table、slot mapping、ragged metadata 到 attention backend/kernel 的寻址与执行契约 | `Attention` 与 unified ops、backend interface/registry/selector（含 `supports_head_size_v`）、CUDA platform、`BlockTables`、`UvaBufferPool`/`StagedWriteTensor`、`FlashAttentionBackend`、ROCm `PagedAttention` helper | 历史 PagedAttention kernel 与当前实际 backend 必须分开；FlashAttention 等实现可直接消费分页 KV |
 | 07 | 解释 SchedulerOutput 如何成为 GPU forward 和采样结果 | UniProc/Multiproc Executor、WorkerWrapper/GPU Worker、`PPTransport`、model registry/loader、`GPUModelRunner`、`Sampler` 与 outputs、`init_speculator` / XPress / FLy（归一化熵） | unique reply 不等于单 rank 执行；V1 Engine 与 Runner 世代是两个维度，当前 GPU 路径统一使用 `GPUModelRunner` |
 | 08 | 解释异步调度、compile 和 CUDA Graph 的开销优化 | `AsyncScheduler`、EngineCore batch queue（`deferred_step`）、compile decorator/backend/ranges/cache、`CUDAGraphWrapper`、`CudaGraphManager`、`CUDAGraphCaptureDefaults` | batch queue 与 async scheduler 分开；配置模式与 runtime mode 分开；`torch.compile` 与 CUDA Graph 分层讲；平台钩子决定默认 capture grid |
-| 09 | 解释 TP/PP/DP/EP/PCP/DCP 拓扑、group、ownership 和通信恢复语义 | `ParallelConfig`、`vllm/distributed/parallel_state.py`、TP linear、PP `PPTransport`/`CopyEngineTransport`/`NcclTransport`、DP client/coordinator/`PrefillHold`、`MoERunner`/`mooncake_ep`、Elastic EP、`PCPManager`、DCP ops、MP/Ray executors | 当前 worker `world_size=TP×PP×PCP`，DCP 按全局 rank 排序且不扩进程；EP 展平 DP×PCP×TP，`all2all_backend` 默认 `"auto"`；Ray 使用 `RayExecutorV2` |
+| 09 | 解释 TP/PP/DP/EP/PCP/DCP 拓扑、group、ownership 和通信恢复语义 | `ParallelConfig`、`vllm/distributed/parallel_state.py`、TP linear、PP `PPTransport`/`CopyEngineTransport`/`NcclTransport`、DP client/coordinator/`PrefillHold`、`MoERunner`/`mooncake_ep`、Elastic EP、`PCPManager`、`gpu/cp_utils.py`、DCP ops、MP/Ray executors | 当前 worker `world_size=TP×PP×PCP`，DCP 按全局 rank 排序且不扩进程；EP 展平 DP×PCP×TP，`all2all_backend` 默认 `"auto"`；Ray 使用 `RayExecutorV2` |
 | 10 | 建立可复现的 benchmark、metrics、profiling、归因与回归方法 | latency/throughput/serve/forward/startup benchmark、warmup `cache_salt` 隔离、datasets、sweep/Pareto、V1 metrics、`IterationTimer`、`ScheduledWorkload`/`QueuedWorkload`、`ProfilerConfig`、组件微基准 | 客户端与内部计时边界分开；性能结论必须绑定 workload、噪声、配置和正确性验证 |
 
 ## 审计修正
@@ -160,3 +160,12 @@ python3 scripts/check_book.py
 - 08：补充 `async_scheduling_depth`、`CUDAGraphCaptureDefaults`、`Platform.get_cudagraph_capture_defaults`、`validate_cudagraph_capture_grid`、`num_output_placeholder_steps`、`_min_in_flight_output_tokens`、`deferred_step`、`intermediate_tensor_rows`、`_warmup_for_capture` 与 `remove_bytecode_hooks`。
 - 09：从 `gpu_worker.py` 移除已迁出的 `AsyncIntermediateTensors`/`irecv_tensor_dict`/`isend_tensor_dict`，改为锚定 `vllm/distributed/pp_transport/`（`PPTransport`/`NcclTransport`/`CopyEngineTransport`/`PPBroadcast`/`CopyEngineBroadcast`/`NcclBroadcast`），并新增 `vllm/v1/worker/gpu/dp_utils.py`（7×DP `dispatch_cg_and_sync_dp`/`sync_cudagraph_and_dp_padding`）、`dp_prefill_hold.py`、`mooncake_ep.py` 与对应测试。
 - 10：将弃用的 `capture_torch_profiler` 替换为 `validate_profile_prefix`，补充 `iteration_timing.py`、`iteration_workload.py`、`cache_hit_source.py`、`VllmConfig.gpu_iteration_timing`、`get_worker_rank_suffix`、`StartProfileRequest`、`build_per_request_timing_metrics`、`benchmarks/forward/main.py`、`benchmarks/startup.py` 及 `serve.py` warmup `cache_salt` 隔离锚点。
+
+## 2026-12-25 main `0219e1a3` 全书升级锚点
+
+- 01：`apply_top_k_top_p` / `apply_top_k_top_p_triton` 改锚定 `vllm/v1/worker/gpu/sample/`，CPU 路径改锚定 `vllm/v1/worker/cpu/topk_topp_sampler.py`。
+- 03：`get_kv_cache_configs` / `get_pipeline_stages` 改为 `plan_kv_cache`；`_reject_add_while_paused` 改为 `_reject_add`；测试改为 `test_pause_or_shutdown_rejects_new_requests`。
+- 05：`plan_kv_cache`；`HiSparseSourceManager` 拆成 `HiSparseHostManager` / `HiSparseHotManager` / `HiSparseDeviceManager`；补充 `SparseSlidingWindowManager`。
+- 06：删除 `clear_input_block_tables`，改锚定 `get_dummy_block_tables` 与 `FastPrefillHelper`。
+- 07：补充 `DraftEarlyExit.clamp_num_drafted`、`restore_for_sampling`、`get_num_tokens_for_dispatch`。
+- 09：删除 `vllm/v1/worker/cp_utils.py`；DCP 拆分函数改锚定 `vllm/v1/attention/ops/dcp.py`，兼容性检查锚定 `vllm/v1/worker/gpu/cp_utils.py`。

@@ -1,6 +1,6 @@
 # 第 06 章实验：分页寻址与 Attention Backend
 
-状态说明（2026-12-07，上游 commit `04493a58`）：本章纯 Python 教学程序与 15 个 CPU 单元测试可在本地确定性复现；当前机器没有可用的 vLLM NVIDIA GPU runtime，下文涉及 GPU 的步骤与空白表格均为待执行实验模板，不代表已经运行或测试通过。
+状态说明（2026-12-25，上游 commit `0219e1a3`）：本章纯 Python 教学程序与 15 个 CPU 单元测试可在本地确定性复现；当前机器没有可用的 vLLM NVIDIA GPU runtime，下文涉及 GPU 的步骤与空白表格均为待执行实验模板，不代表已经运行或测试通过。
 
 本实验先用纯 Python 验证地址与数值契约，再给出需要 NVIDIA GPU 和可运行 vLLM 环境的
 动态核对步骤。不要把教学模型的耗时当作 kernel 性能。
@@ -8,8 +8,8 @@
 ## 1. 基线
 
 ```text
-source commit: 04493a58325153c58b373ef0546ddc87a6ef036a
-verified date: 2026-12-07
+source commit: 0219e1a3ead00322fb63023ee511f4b0e7c22d5a
+verified date: 2026-12-25
 ```
 
 ```bash

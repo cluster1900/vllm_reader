@@ -452,4 +452,4 @@ $$
 - 本文件（`glossary/notation.md`）是全书符号的唯一登记处：第 1 节是带固定含义的命名符号（可以只在一章里出现），
   第 3 节是只在一节里用的符号（裸字母，也有少数用 `\mathrm` 写的命名符号，如 $\mathrm{score}_i$、$\mathrm{cap\_bound}$）；改名后在第 4 节追加一行。第 1 节与第 3 节的符号互不相交、第 1 节的符号只登记一次，由 `tests/test_notation.py` 检查。
 - `glossary/terms.md`、`book/README.md`、`book/reading-guide.md`：术语表、总览和阅读指南，改符号约定时同步检查。
-- 章节保持 `draft`、`runtime_verified: false`；源码引用保持 pin `04493a58325153c58b373ef0546ddc87a6ef036a`。
+- 章节保持 `draft`、`runtime_verified: false`；源码引用保持 pin `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`。

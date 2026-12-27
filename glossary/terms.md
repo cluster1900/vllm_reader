@@ -121,6 +121,8 @@
 | UVA | 统一虚拟寻址；本书的 UVA buffer 让 GPU 访问映射后的 pinned 主机内存，不等于把所有元数据复制进显存。 |
 | TMA | 部分 NVIDIA GPU 支持的张量内存搬运机制；是否使用要看设备与 kernel 路径。 |
 | DBO / microbatch | 双批次重叠 / 把批次拆为较小执行单元；能否重叠受依赖、缓冲区和后端条件约束。 |
+| HiSparse | 分层稀疏 KV：热点块留在 GPU，其余页可放在主机侧私有池；与普通 GPU block pool 分开管理。 |
+| Host-pinned KV | 集成 GPU 上把 KV 放进 host-pinned 内存的可选路径；与 HiSparse、sleep mode 等互斥。 |
 
 对应缓存规格与执行边界可从 `vllm/v1/kv_cache_interface.py`、
 `vllm/v1/worker/gpu/buffer_utils.py` 及第 05–09 章源码索引继续追踪。

@@ -118,7 +118,7 @@ flowchart LR
 
 ## 版本策略
 
-- 本书的源码基线是 vLLM `04493a58325153c58b373ef0546ddc87a6ef036a`（提交日期 2026-12-07，vLLM `main`），详见[阅读指南](reading-guide.md)的“源码基线”。
+- 本书的源码基线是 vLLM `0219e1a3ead00322fb63023ee511f4b0e7c22d5a`（提交日期 2026-12-25，vLLM `main`），详见[阅读指南](reading-guide.md)的“源码基线”。
 - 主体叙事以当前 vLLM V1 Engine 与统一 GPU Model Runner（`vllm/v1/worker/gpu/model_runner.py`，设计文档中常简称 MRV2）为准；不再在正文中堆叠旧版 V0、已删除的 MRV1 或跨版本变更日志，以免干扰初学者建立清晰心智模型。
 - 每完成一章，将该章从 `outline` 改为 `draft`；完成源码和实验复核后才改为
   `verified`。
